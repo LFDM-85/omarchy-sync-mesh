@@ -2168,6 +2168,28 @@ class CatalogueTests(unittest.TestCase):
             self.assertIn("themes", sent)
             self.assertIn("hyprland", sent)
 
+    def test_send_with_only_left_out_additions_still_reports_them(self) -> None:
+        # Judge reproducer: after a full send, add only a too-big video and a
+        # symlink, then Send this machine. It must say what was left out and why.
+        with TempHome() as env:
+            remote = env.home / "remote.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+            write(env.ctx.user_themes / "alpha" / "colors.toml", 'accent = "alpha"\n')
+            write(env.ctx.config_hypr / "looknfeel.lua", "rounding = 4\n")
+            with patch.object(cs, "MAX_SYNC_FILE_BYTES", 1024), patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(remote)]))
+                first = cs.cmd_resync(env.ctx, argparse_ns(side="local"))
+                self.assertTrue(first["ok"], first)
+                (env.ctx.user_themes / "alpha" / "huge.mp4").write_bytes(b"x" * 4096)
+                os.symlink("/etc/hostname", env.ctx.user_themes / "alpha" / "link.png")
+                again = cs.cmd_resync(env.ctx, argparse_ns(side="local"))
+            self.assertTrue(again["ok"], again)
+            reasons = {x["path"]: x["reason"] for x in again["report"]["left_out"]}
+            self.assertIn("per-file limit", reasons["omarchy/themes/alpha/huge.mp4"])
+            self.assertIn("symbolic link", reasons["omarchy/themes/alpha/link.png"])
+            self.assertEqual(again["report"]["files"], 0)
+            self.assertIn("left out on purpose", again["message"])
+
 
 class LargeRepoTests(unittest.TestCase):
     def test_git_history_does_not_count_against_reading_the_repo(self) -> None:

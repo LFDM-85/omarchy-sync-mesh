@@ -4561,7 +4561,14 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     nested.push = True
     if not files and not shortcuts and not plugins and not theme and not git_fields.get("ahead"):
         snap = build_snapshot(ctx, fetch=False)
-        snap["message"] = "Nothing local to publish."
+        # Still say what was left out and why: a machine whose only new things
+        # are a too-big video or a symlink must not hear just "nothing to do".
+        left_out = publish_left_out(diff, set(), bool(args.include_machine))
+        snap["published"] = []
+        snap["report"] = build_report("publish", [], diff, left_out)
+        snap["message"] = "Nothing new to send: the repo already has this machine's portable setup." + (
+            f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} left out on purpose (see the report)." if left_out else ""
+        )
         return snap
     result = cmd_publish(ctx, nested)
     result["message"] = "Published this machine as the source of truth. " + str(result.get("message") or "")
