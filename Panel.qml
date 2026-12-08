@@ -114,8 +114,8 @@ Panel {
     if (syncState === "empty") return "Send this machine to seed it."
     if (firstSync) return "New machine. Choose what to apply; nothing changes until you confirm."
     if (alarming) return "Both sides changed. Decide item by item in Choose."
-    var notPicked = Number(st.not_picked || 0)
-    var picked = notPicked > 0 ? " " + notPicked + " more in the repo, not picked here." : ""
+    // Not-picked counts live on the Choose categories, not here.
+    var picked = ""
     if (syncState === "remote-ahead") {
       if (Number(st.behind || 0) > 0) return "Origin has " + st.behind + (Number(st.behind) === 1 ? " new commit." : " new commits.")
       // The hero carries the count; this line says where it comes from.
@@ -734,48 +734,44 @@ Panel {
 
   // ConfirmDialog shows one message at title size, so each stays short; the
   // details live in the result report after the action.
+  // One short question, the way the built-in panels confirm; a warning, when
+  // there is one, is a second short sentence.
   function confirmText() {
     var k = confirmKind
     var sel
     if (k === "apply-items" || k === "publish-items") {
       sel = k === "apply-items" ? applySelection : publishSelection
-      var what = sel.count + (sel.count === 1 ? " item" : " items") + " (" + Model.formatBytes(sel.bytes) + ")"
-      var msg = k === "apply-items"
-        ? "Apply " + what + "? A backup is made first."
-        : "Send " + what + " to the repo?"
+      var what = sel.count + (sel.count === 1 ? " item" : " items")
+      var msg = k === "apply-items" ? "Apply " + what + "?" : "Send " + what + " to the repo?"
       var warn = confirmWarning()
-      return warn ? msg + "\n\n" + warn : msg
+      return warn ? msg + " " + warn : msg
     }
-    if (k === "receive-all") return "Take every safe item from the repo? A backup is made first."
-    if (k === "undo") return "Undo the last apply? Its backup is put back."
-    if (k === "publish") return syncState === "empty" ? "Seed the repo from this machine?" : "Send the ticked changes to the repo?"
+    if (k === "receive-all") return "Take every safe update?"
+    if (k === "undo") return "Undo the last apply?"
+    if (k === "publish") return syncState === "empty" ? "Seed the repo from this machine?" : "Send the ticked changes?"
     if (k === "apply") {
       var w = confirmWarning()
-      return "Apply the ticked changes here? A backup is made first." + (w ? "\n\n" + w : "")
+      return "Apply the ticked changes?" + (w ? " " + w : "")
     }
-    if (k === "switch-repo") return "Use a different repo? Local files are kept."
-    if (k === "resync-repo") return "Make this machine match the repo? A backup is made first."
-    if (k === "resync-local") return "Send everything portable to the repo?"
-    if (k === "install-apps") return "Install this profile's apps in a terminal?"
-    return "Unlink the repo? Local files are kept."
+    if (k === "switch-repo") return "Use a different repo?"
+    if (k === "resync-repo") return "Make this machine match the repo?"
+    if (k === "resync-local") return "Send everything to the repo?"
+    if (k === "install-apps") return "Install this profile's apps?"
+    return "Unlink the repo?"
   }
 
   function confirmWarning() {
     var k = confirmKind
     if (k === "apply-items") {
-      var w = []
-      if (applySelection.codeNames.length > 0)
-        w.push("Runs code: " + applySelection.codeNames.slice(0, 3).join(", ") + (applySelection.codeNames.length > 3 ? "…" : ""))
-      if (applySelection.nothing.length > 0)
-        w.push(applySelection.nothing.length + " already the same, skipped")
-      return w.join("\n")
+      var c = applySelection.codeNames
+      if (c.length === 1) return c[0] + " runs code."
+      if (c.length > 1) return c.length + " of them run code."
+      return ""
     }
-    if (k === "publish-items" && publishSelection.nothing.length > 0)
-      return publishSelection.nothing.length + " not on this machine or already sent, skipped"
     if (k === "apply" || k === "publish") {
       var names = root.selectedRemovals(k)
       if (names.length === 0) return ""
-      return "Deletes " + names.length + (names.length === 1 ? " item" : " items") + (k === "apply" ? " here" : " from the repo")
+      return names.length + (names.length === 1 ? " is deleted" : " are deleted") + (k === "apply" ? " here." : " from the repo.")
     }
     return ""
   }
@@ -1471,10 +1467,10 @@ Panel {
               width: parent.width
               icon: "󰜺"
               iconColor: root.dim
-              title: String(modelData.path || "")
-              titleElide: Text.ElideMiddle
-              detailLines: 2
+              // The file's name and why; the full path and reason are in the hover.
+              title: String(modelData.path || "").replace(/\/+$/, "").split("/").pop()
               detail: String(modelData.reason || "").replace(/\s*\([^)]*\)\s*$/, "")
+              hoverText: String(modelData.path || "") + "\n" + String(modelData.reason || "")
             }
           }
           Text {
@@ -1605,8 +1601,18 @@ Panel {
           width: parent.width
           spacing: Style.spacing.labelGap
           InfoPair { visible: !root.editingRepo; label: "Remote"; value: Model.repoName(root.status.repo_url) || "—" }
-          InfoPair { label: "Branch"; value: String((root.status.branch || "—") + (root.status.head ? " @ " + root.status.head : "")) }
-          InfoPair { label: "Ahead / behind"; value: String(root.status.ahead || 0) + " / " + String(root.status.behind || 0) }
+          // Ahead / behind joins the branch only when it is not zero.
+          InfoPair {
+            label: "Branch"
+            value: {
+              var st = root.status || {}
+              var v = String((st.branch || "—") + (st.head ? " @ " + st.head : ""))
+              var a = Number(st.ahead || 0), b = Number(st.behind || 0)
+              if (a > 0) v += " · " + a + " ahead"
+              if (b > 0) v += " · " + b + " behind"
+              return v
+            }
+          }
           InfoPair { label: "Last apply"; value: Model.relativeAgo(root.status.last_apply_at) }
           InfoPair { label: "Last send"; value: Model.relativeAgo(root.status.last_publish_at) }
           InfoPair {
@@ -1756,27 +1762,25 @@ Panel {
                   font.pixelSize: Style.font.heading
                   Layout.alignment: Qt.AlignVCenter
                 }
-                ColumnLayout {
+                Text {
                   Layout.fillWidth: true
-                  spacing: Style.space(1)
-                  Text {
-                    Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    text: catBlock.modelData.title
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    elide: Text.ElideRight
-                  }
-                  Text {
-                    Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    text: Model.categorySummary(catBlock.modelData, catBlock.picked)
-                    color: root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    elide: Text.ElideRight
-                  }
+                  textFormat: Text.PlainText
+                  text: catBlock.modelData.title
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+                // The counts as small muted meta on the right, like Audio's percentages.
+                Text {
+                  Layout.maximumWidth: catHead.width * 0.45
+                  textFormat: Text.PlainText
+                  // Open, the rows show each state, so the meta is for closed categories.
+                  text: catBlock.expanded ? "" : Model.categorySummary(catBlock.modelData, catBlock.picked)
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
                 }
                 PanelActionButton {
                   visible: catBlock.expanded && catBlock.modelData.to_apply > 0
@@ -1918,29 +1922,22 @@ Panel {
         font.pixelSize: Style.font.heading
         Layout.alignment: Qt.AlignVCenter
       }
-      ColumnLayout {
+      Text {
         Layout.fillWidth: true
-        spacing: Style.space(1)
-        Text {
-          Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: actionRow.title
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          font.bold: actionRow.primary
-          elide: Text.ElideRight
-        }
-        Text {
-          Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: actionRow.caption
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-        }
+        textFormat: Text.PlainText
+        text: actionRow.title
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: actionRow.primary
+        elide: Text.ElideRight
       }
+    }
+
+    // What the action does, on hover, as the built-in panels explain theirs.
+    PanelToolTip {
+      visible: actionMa.containsMouse && actionRow.caption !== ""
+      text: actionRow.caption
     }
   }
 
@@ -1952,6 +1949,14 @@ Panel {
     readonly property bool picked: !!root.catPicks[String(entry.id || "")]
     readonly property bool actionable: !!(entry.can_apply || entry.can_publish)
     readonly property string entryState: String(entry.state || "")
+    readonly property bool runsCode: !!entry.runs_code && !!entry.can_apply
+    // Files, size, version and the rest live in the hover, so the list stays
+    // one line per item.
+    readonly property string hoverText: {
+      var d = String(entry.detail || "")
+      if (runsCode) d = (d ? d + "\n" : "") + "Runs code here"
+      return d
+    }
 
     implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
     hasCursor: rowMa.containsMouse && actionable
@@ -1962,9 +1967,13 @@ Panel {
       id: rowMa
       anchors.fill: parent
       hoverEnabled: true
-      enabled: rowRoot.actionable
       cursorShape: rowRoot.actionable ? Qt.PointingHandCursor : Qt.ArrowCursor
-      onClicked: root.toggleCatalogue(String(rowRoot.entry.id || ""))
+      onClicked: if (rowRoot.actionable) root.toggleCatalogue(String(rowRoot.entry.id || ""))
+    }
+
+    PanelToolTip {
+      visible: rowMa.containsMouse && rowRoot.hoverText !== ""
+      text: rowRoot.hoverText
     }
 
     RowLayout {
@@ -1999,39 +2008,25 @@ Panel {
         }
       }
 
-      ColumnLayout {
+      Text {
         Layout.fillWidth: true
-        spacing: Style.space(1)
-        Text {
-          Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: String(rowRoot.entry.name || rowRoot.entry.id || "")
-          color: root.foreground
-          opacity: rowRoot.actionable ? 1 : 0.6
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          elide: Text.ElideRight
-        }
-        Text {
-          Layout.fillWidth: true
-          visible: text !== ""
-          textFormat: Text.PlainText
-          text: String(rowRoot.entry.detail || "")
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-        }
-        Text {
-          Layout.fillWidth: true
-          visible: !!rowRoot.entry.runs_code && !!rowRoot.entry.can_apply
-          textFormat: Text.PlainText
-          text: "Runs code here"
-          color: root.urgent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-        }
+        textFormat: Text.PlainText
+        text: String(rowRoot.entry.name || rowRoot.entry.id || "")
+        color: root.foreground
+        opacity: rowRoot.actionable ? 1 : 0.6
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        elide: Text.ElideRight
+      }
+      // Items that run code carry a quiet marker; the hover says so in words.
+      Text {
+        visible: rowRoot.runsCode
+        textFormat: Text.PlainText
+        text: "󰅩"
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.alignment: Qt.AlignVCenter
       }
 
       StateBadge {
@@ -2199,15 +2194,25 @@ Panel {
   }
 
   // A read-only report line: icon, title, caption, optional figure.
+  // One line per report item: icon, name, the detail as muted meta, and a
+  // size on the right. The whole text is in the hover.
   component InfoRow: Item {
+    id: infoRow
     property string icon: ""
     property color iconColor: root.foreground
     property string title: ""
     property int titleElide: Text.ElideRight
     property string detail: ""
     property string trailing: ""
-    property int detailLines: 1
+    property string hoverText: title + (detail ? "\n" + detail : "")
     implicitHeight: infoContent.implicitHeight
+
+    MouseArea { id: infoMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+    PanelToolTip {
+      visible: infoMa.containsMouse && (infoTitle.truncated || infoDetail.truncated
+        || infoRow.hoverText !== infoRow.title + (infoRow.detail ? "\n" + infoRow.detail : ""))
+      text: infoRow.hoverText
+    }
 
     RowLayout {
       id: infoContent
@@ -2218,41 +2223,38 @@ Panel {
       spacing: Style.space(10)
       Text {
         textFormat: Text.PlainText
-        text: icon
-        color: iconColor
+        text: infoRow.icon
+        color: infoRow.iconColor
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         Layout.alignment: Qt.AlignVCenter
       }
-      ColumnLayout {
+      Text {
+        id: infoTitle
+        Layout.maximumWidth: infoContent.width * 0.5
+        textFormat: Text.PlainText
+        text: infoRow.title
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        elide: infoRow.titleElide
+        Layout.alignment: Qt.AlignVCenter
+      }
+      Text {
+        id: infoDetail
         Layout.fillWidth: true
-        spacing: Style.space(1)
-        Text {
-          Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: title
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          elide: titleElide
-        }
-        Text {
-          Layout.fillWidth: true
-          visible: text !== ""
-          textFormat: Text.PlainText
-          text: detail
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: detailLines > 1 ? Text.WordWrap : Text.NoWrap
-          maximumLineCount: detailLines
-          elide: Text.ElideRight
-        }
+        textFormat: Text.PlainText
+        text: infoRow.detail
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+        Layout.alignment: Qt.AlignVCenter
       }
       Text {
         visible: text !== ""
         textFormat: Text.PlainText
-        text: trailing
+        text: infoRow.trailing
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
