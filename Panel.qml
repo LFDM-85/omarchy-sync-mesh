@@ -24,6 +24,20 @@ Panel {
   // Secondary text the way the built-in panels tint it.
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  // The panel's own strings, in i18n/<language>.json, following the language
+  // picked in Setup the way the built-in panels follow Commons.I18n.
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  function tr(key) { return strings.t(key) }
+  // A counted string: the plural form for n, with n written for the language.
+  function trn(key, n) { return strings.tn(key, Number(n)).arg(Commons.I18n.formatNumber(Number(n))) }
+  // Category names come from the helper in English; the catalog has them by id.
+  function categoryTitle(id, english) {
+    var key = "categoryTitle." + String(id || "")
+    var t = strings.t(key)
+    return t && t !== key ? t : String(english || "")
+  }
+  // Handed to Model.js so its labels translate too.
+  readonly property var translator: ({ t: function(key) { return strings.t(key) } })
   readonly property string scriptPath: String(Qt.resolvedUrl("scripts/config_sync.py")).replace(/^file:\/\//, "")
 
   property bool busy: false
@@ -71,26 +85,26 @@ Panel {
   // Hero meta: a few words, the way the built-in heroes read (PanelHero
   // uppercases it).
   readonly property string heroStatus: {
-    if (!configured) return busy ? "Connecting" : "Not linked"
+    if (!configured) return busy ? tr("hero.connecting") : tr("hero.notLinked")
     if (busy) {
-      var what = progressText || (pendingAction === "connect" ? "Downloading the repo" : "Working")
-      return what + (busySeconds >= 3 ? " · " + busySeconds + " s" : "")
+      var what = progressText || (pendingAction === "connect" ? tr("hero.downloading") : tr("hero.working"))
+      return what + (busySeconds >= 3 ? " · " + tr("hero.seconds").arg(busySeconds) : "")
     }
-    if (syncState === "error") return "Could not read the repo"
-    if (syncState === "invalid") return "Not a config repo"
-    if (syncState === "conflicts") return "Merge conflicts"
-    if (syncState === "empty") return "Empty repo"
-    if (alarming) return "Changed on both sides"
-    if (syncState === "in-sync") return "In sync"
+    if (syncState === "error") return tr("hero.error")
+    if (syncState === "invalid") return tr("hero.invalid")
+    if (syncState === "conflicts") return tr("hero.conflicts")
+    if (syncState === "empty") return tr("hero.empty")
+    if (alarming) return tr("hero.both")
+    if (syncState === "in-sync") return tr("hero.inSync")
     var parts = []
-    if (catCounts.receive > 0) parts.push(catCounts.receive + " to receive")
-    if (catCounts.send > 0) parts.push(catCounts.send + " to send")
-    return parts.length ? parts.join(" · ") : "In sync"
+    if (catCounts.receive > 0) parts.push(trn("hero.toReceive", catCounts.receive))
+    if (catCounts.send > 0) parts.push(trn("hero.toSend", catCounts.send))
+    return parts.length ? parts.join(" · ") : tr("hero.inSync")
   }
   // After an apply or send the report below lists what moved, so the line
   // under the hero only adds what the report does not.
   function reportLine(r) {
-    if (r && r.direction === "apply" && Number(r.files || 0) > 0) return "Backup made. Undo last apply puts it back."
+    if (r && r.direction === "apply" && Number(r.files || 0) > 0) return tr("line.backupMade")
     return ""
   }
   // The panel offers Raise limit as a button, so the terminal hint that the
@@ -98,39 +112,39 @@ Panel {
   readonly property string errorShown: {
     var e = String(lastError || "")
     // Size limits get one short line; the Limits row and Raise limit carry the rest.
-    if (lastFailure && lastFailure.limit === "max_clone_mib") return "The repo is over the storage limit, so nothing was read."
-    if (lastFailure && lastFailure.limit === "max_operation_mib") return "Stopped at the size limit for one sync. Pick fewer items or raise it."
+    if (lastFailure && lastFailure.limit === "max_clone_mib") return tr("line.cloneLimit")
+    if (lastFailure && lastFailure.limit === "max_operation_mib") return tr("line.operationLimit")
     var cut = e.indexOf(" Press Raise limit")
     return (cut > 0 && lastFailure && lastFailure.suggested_mib) ? e.substring(0, cut) : e
   }
   // One short line under the hero. The CLI's status.sync_reason has the long
   // form with file names; the panel keeps to the gist.
   readonly property string summaryText: {
-    if (busy) return "You can close the panel; the result shows here."
+    if (busy) return tr("summary.busy")
     var st = status || {}
-    if (syncState === "error") return "Nothing on this machine was changed."
-    if (syncState === "invalid") return "No Omarchy config in this repo. Check the remote below."
-    if (syncState === "conflicts") return "Git could not merge. Pick a side for each file in Choose."
-    if (syncState === "empty") return "Send this machine to seed it."
-    if (firstSync) return "New machine. Choose what to apply; nothing changes until you confirm."
-    if (alarming) return "Both sides changed. Decide item by item in Choose."
+    if (syncState === "error") return tr("summary.error")
+    if (syncState === "invalid") return tr("summary.invalid")
+    if (syncState === "conflicts") return tr("summary.conflicts")
+    if (syncState === "empty") return tr("summary.empty")
+    if (firstSync) return tr("summary.firstSync")
+    if (alarming) return tr("summary.both")
     // Not-picked counts live on the Choose categories, not here.
     var picked = ""
     if (syncState === "remote-ahead") {
-      if (Number(st.behind || 0) > 0) return "Origin has " + st.behind + (Number(st.behind) === 1 ? " new commit." : " new commits.")
+      if (Number(st.behind || 0) > 0) return trn("summary.behind", st.behind)
       // The hero carries the count; this line says where it comes from.
-      return "Updates since your last sync." + picked
+      return tr("summary.updates") + picked
     }
     if (syncState === "local-ahead") {
-      if (Number(st.ahead || 0) > 0) return st.ahead + (Number(st.ahead) === 1 ? " commit" : " commits") + " not pushed yet."
+      if (Number(st.ahead || 0) > 0) return trn("summary.ahead", st.ahead)
       var l = Number(st.local_changes || 0)
-      return (l > 0 ? l + (l === 1 ? " change" : " changes") + " here to send." : "Changes here to send.") + picked
+      return (l > 0 ? trn("summary.localChanges", l) : tr("summary.localChangesSome")) + picked
     }
     if (syncState === "ready") {
       var d = Number(st.unknown_differs || 0)
-      return (d > 0 ? d + (d === 1 ? " file differs" : " files differ") + " with no earlier sync." : "Pick a side in Choose.") + picked
+      return (d > 0 ? trn("summary.differs", d) : tr("summary.pickSide")) + picked
     }
-    return "Matches the repo" + (st.head ? " at " + st.head : "") + "." + picked
+    return (st.head ? tr("summary.matchesAt").arg(st.head) : tr("summary.matches")) + picked
   }
   // The one emphasised action on the overview.
   readonly property string primaryAction: {
@@ -160,8 +174,8 @@ Panel {
   readonly property bool pending: syncState === "ready" || syncState === "empty" || syncState === "remote-ahead" || syncState === "local-ahead" || alarming
   readonly property color stateColor: alarming ? urgent : (pending ? accent : foreground)
   readonly property var tabs: [
-    { name: "Overview", icon: "󰋼" },
-    { name: "Choose", icon: "󰄲" }
+    { name: tr("tab.overview"), icon: "󰋼" },
+    { name: tr("tab.choose"), icon: "󰄲" }
   ]
   readonly property var allReviewItems: incomingItems.concat(outgoingItems).concat(bothItems)
   // Deletions are opt-in, so they are only ever a surprise if the confirm step stays silent.
@@ -291,8 +305,10 @@ Panel {
     run(["unhide", "--all"])
   }
 
-  function refresh(fetch) {
-    run(["snapshot"].concat(fetch ? ["--fetch"] : []))
+  // checkOnly: the background check learns what is new without updating
+  // the clone, so it downloads no file contents (themes, videos).
+  function refresh(fetch, checkOnly) {
+    run(["snapshot"].concat(fetch ? ["--fetch"] : []).concat(checkOnly ? ["--check-only"] : []))
   }
 
   // One-click receiver flow: fetch the repo and install everything portable.
@@ -300,7 +316,7 @@ Panel {
   // overwriting them, then this panel opens the review workspace.
   function refreshAndApply() {
     if (!configured) {
-      lastError = "Connect the source repository first."
+      lastError = tr("error.connectFirst")
       return
     }
     openOnChanges = false
@@ -310,7 +326,7 @@ Panel {
   function connectRepo() {
     var url = String(repoUrlInput || "").trim()
     if (!url) {
-      lastError = "Paste a git URL or a local path to your omarchy-config repo."
+      lastError = tr("error.pasteUrl")
       return
     }
     lastError = ""
@@ -600,17 +616,17 @@ Panel {
 
   function requestApply() {
     if (unresolvedBoth > 0) {
-      lastError = "Pick Keep local or Take repo for each file that changed on both sides."
+      lastError = tr("error.pickBoth")
       activeTab = 1
       return
     }
     if (conflictFiles.length > 0) {
-      lastError = "Resolve git merge conflicts before applying."
+      lastError = tr("error.resolveBeforeApply")
       activeTab = 1
       return
     }
     if (selectedApplyFiles().length + selectedApplyShortcuts().length + selectedApplyPlugins().length + selectedBundleFiles("apply").length === 0 && !selectedApplyTheme()) {
-      lastError = "Check the incoming shortcuts, plugins, or files you want to apply."
+      lastError = tr("error.checkIncoming")
       activeTab = 1
       return
     }
@@ -619,17 +635,17 @@ Panel {
 
   function requestPublish() {
     if (unresolvedBoth > 0) {
-      lastError = "Pick Keep local or Take repo for each file that changed on both sides."
+      lastError = tr("error.pickBoth")
       activeTab = 1
       return
     }
     if (conflictFiles.length > 0) {
-      lastError = "Resolve git merge conflicts before publishing."
+      lastError = tr("error.resolveBeforePublish")
       activeTab = 1
       return
     }
     if (selectedPublishFiles().length + selectedPublishShortcuts().length + selectedPublishPlugins().length + selectedBundleFiles("publish").length === 0 && !selectedPublishTheme() && Number(status.ahead || 0) === 0) {
-      lastError = "Check the local shortcuts, plugins, or files you want to publish."
+      lastError = tr("error.checkOutgoing")
       activeTab = 1
       return
     }
@@ -704,14 +720,14 @@ Panel {
   function requestCatalogue(direction) {
     var sel = direction === "apply" ? applySelection : publishSelection
     if (conflictFiles.length > 0) {
-      lastError = "Resolve the git conflicts at the top of Choose first."
+      lastError = tr("error.resolveFirst")
       activeTab = 1
       return
     }
     if (sel.count === 0) {
       lastError = direction === "apply"
-        ? "Tick the items you want on this machine in Choose first."
-        : "Tick the items you want to send in Choose first."
+        ? tr("error.tickApply")
+        : tr("error.tickSend")
       activeTab = 1
       return
     }
@@ -741,54 +757,53 @@ Panel {
     var sel
     if (k === "apply-items" || k === "publish-items") {
       sel = k === "apply-items" ? applySelection : publishSelection
-      var what = sel.count + (sel.count === 1 ? " item" : " items")
-      var msg = k === "apply-items" ? "Apply " + what + "?" : "Send " + what + " to the repo?"
+      var msg = trn(k === "apply-items" ? "confirm.applyItems" : "confirm.sendItems", sel.count)
       var warn = confirmWarning()
       return warn ? msg + " " + warn : msg
     }
-    if (k === "receive-all") return "Take every safe update?"
-    if (k === "undo") return "Undo the last apply?"
-    if (k === "publish") return syncState === "empty" ? "Seed the repo from this machine?" : "Send the ticked changes?"
+    if (k === "receive-all") return tr("confirm.receiveAll")
+    if (k === "undo") return tr("confirm.undo")
+    if (k === "publish") return syncState === "empty" ? tr("confirm.seed") : tr("confirm.sendTicked")
     if (k === "apply") {
       var w = confirmWarning()
-      return "Apply the ticked changes?" + (w ? " " + w : "")
+      return tr("confirm.applyTicked") + (w ? " " + w : "")
     }
-    if (k === "switch-repo") return "Use a different repo?"
-    if (k === "resync-repo") return "Make this machine match the repo?"
-    if (k === "resync-local") return "Send everything to the repo?"
-    if (k === "install-apps") return "Install this profile's apps?"
-    return "Unlink the repo?"
+    if (k === "switch-repo") return tr("confirm.switchRepo")
+    if (k === "resync-repo") return tr("confirm.resyncRepo")
+    if (k === "resync-local") return tr("confirm.resyncLocal")
+    if (k === "install-apps") return tr("confirm.installApps")
+    return tr("confirm.unlink")
   }
 
   function confirmWarning() {
     var k = confirmKind
     if (k === "apply-items") {
       var c = applySelection.codeNames
-      if (c.length === 1) return c[0] + " runs code."
-      if (c.length > 1) return c.length + " of them run code."
+      if (c.length === 1) return tr("confirm.runsCodeOne").arg(c[0])
+      if (c.length > 1) return trn("confirm.runsCodeMany", c.length)
       return ""
     }
     if (k === "apply" || k === "publish") {
       var names = root.selectedRemovals(k)
       if (names.length === 0) return ""
-      return names.length + (names.length === 1 ? " is deleted" : " are deleted") + (k === "apply" ? " here." : " from the repo.")
+      return trn(k === "apply" ? "confirm.deletesHere" : "confirm.deletesRepo", names.length)
     }
     return ""
   }
 
   function confirmButtonText() {
     switch (confirmKind) {
-      case "disconnect": return "Unlink"
-      case "switch-repo": return "Switch"
-      case "resync-repo": return "Match"
-      case "resync-local": return "Send all"
-      case "install-apps": return "Install"
-      case "publish": return syncState === "empty" ? "Seed" : "Send"
-      case "publish-items": return "Send"
-      case "apply-items": return "Apply"
-      case "receive-all": return "Take all"
-      case "undo": return "Undo"
-      default: return "Apply"
+      case "disconnect": return tr("button.unlink")
+      case "switch-repo": return tr("button.switch")
+      case "resync-repo": return tr("button.match")
+      case "resync-local": return tr("button.sendAll")
+      case "install-apps": return tr("button.install")
+      case "publish": return syncState === "empty" ? tr("button.seed") : tr("button.send")
+      case "publish-items": return tr("button.send")
+      case "apply-items": return tr("button.apply")
+      case "receive-all": return tr("button.takeAll")
+      case "undo": return tr("button.undo")
+      default: return tr("button.apply")
     }
   }
 
@@ -807,14 +822,14 @@ Panel {
   function saveEditRepo() {
     var url = String(repoUrlInput || "").trim()
     if (!url) {
-      lastError = "Paste a git URL or a local path to the config repo."
+      lastError = tr("error.pasteUrl")
       return
     }
     var current = String((status && status.repo_url) || "").replace(/\/+$/, "").replace(/\.git$/, "")
     var next = url.replace(/\/+$/, "").replace(/\.git$/, "")
     if (current && (next === current || next === current + ".git" || current === next + ".git")) {
       editingRepo = false
-      lastMessage = "Already linked to that repo."
+      lastMessage = tr("message.alreadyLinked")
       return
     }
     confirmKind = "switch-repo"
@@ -935,25 +950,25 @@ Panel {
     busy = false
     var raw = String(text || "").trim()
     if (!raw) {
-      lastError = "The sync helper returned no output."
+      lastError = tr("error.noOutput")
       return
     }
     if (raw.length > 5 * 1024 * 1024) {
-      lastError = "Sync response exceeded maximum buffer size limit (5MB)."
+      lastError = tr("error.tooLarge")
       return
     }
     var data
     try {
       data = JSON.parse(raw)
     } catch (e) {
-      lastError = "Could not parse sync helper output."
+      lastError = tr("error.parse")
       return
     }
     progressText = ""
     if (data.report) lastReport = data.report
     if (!data.ok) {
       lastFailure = data
-      lastError = String(data.error || "Sync failed.")
+      lastError = String(data.error || tr("error.failed"))
       // A linked machine whose refresh failed (repo over a limit, network)
       // stays on the linked view with Retry / Raise limit, not on first-time setup.
       if (data.status && data.status.configured && !configured) status = data.status
@@ -971,7 +986,7 @@ Panel {
       applySnapshot(data)
     if (data.needs_review || data.needs_choice) {
       activeTab = 1
-      lastMessage = String(data.message || "Local edits need a decision.")
+      lastMessage = String(data.message || tr("message.localEdits"))
     }
     if (data.undone) lastReport = null
     if (data.push_error)
@@ -995,13 +1010,13 @@ Panel {
     }
   }
 
-  Component.onCompleted: refresh(true)
+  Component.onCompleted: refresh(true, true)
 
   Timer {
     interval: 10 * 60 * 1000
     running: true
     repeat: true
-    onTriggered: if (!root.busy) root.refresh(true)
+    onTriggered: if (!root.busy) root.refresh(true, true)
   }
 
   Process {
@@ -1049,7 +1064,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: "󰓦"
-    tooltipText: configured ? "Sync Mesh · right-click to refresh" : "Sync Mesh · link a config repo"
+    tooltipText: configured ? root.tr("tooltip.barLinked") : root.tr("tooltip.barUnlinked")
     onPressed: function(b) {
       if (b === Qt.RightButton) root.refreshAndApply()
       else root.toggle()
@@ -1130,11 +1145,14 @@ Panel {
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.VerticalFlick
         interactive: contentHeight > height
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        // Shown whenever the content runs past the capped height, so a row cut
+        // at the bottom edge reads as "scroll for more", not as a clipped panel.
+        ScrollBar.vertical: ScrollBar { id: vScroll; visible: policy === ScrollBar.AlwaysOn; policy: contentScroll.contentHeight > contentScroll.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
 
         Column {
           id: mainCol
-          width: contentScroll.width
+          // Leaves room for the scrollbar when the content scrolls.
+          width: contentScroll.width - (vScroll.visible ? vScroll.width + Style.space(6) : 0)
           spacing: Style.space(12)
 
           PanelHero {
@@ -1158,7 +1176,7 @@ Panel {
               PanelActionButton {
                 visible: root.configured
                 iconText: "󰑐"
-                tooltipText: "Refresh (r)"
+                tooltipText: root.tr("tooltip.refresh")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 enabled: !root.busy
@@ -1193,7 +1211,7 @@ Panel {
               Button {
                 visible: !!(root.lastFailure && root.lastFailure.suggested_mib && root.lastFailure.limit)
                 text: root.lastFailure && root.lastFailure.suggested_mib
-                  ? "Raise limit to " + Model.formatBytes(Number(root.lastFailure.suggested_mib) * 1048576)
+                  ? root.tr("button.raiseLimit").arg(Model.formatBytes(Number(root.lastFailure.suggested_mib) * 1048576))
                   : ""
                 foreground: root.foreground
                 fontFamily: root.fontFamily
@@ -1210,7 +1228,7 @@ Panel {
               }
               Button {
                 visible: root.lastArgs.length > 0
-                text: "Retry"
+                text: root.tr("button.retry")
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
@@ -1230,7 +1248,7 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: "Keep this machine's Omarchy setup in a private Git repo."
+              text: root.tr("setup.intro")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -1239,12 +1257,12 @@ Panel {
 
             GuideStep {
               step: "1"
-              title: "Create a private repo"
-              body: "Name it omarchy-config."
+              title: root.tr("setup.step1")
+              body: root.tr("setup.step1Body")
               Row {
                 spacing: Style.spacing.sm
                 Button {
-                  text: "Open GitHub"
+                  text: root.tr("button.openGithub")
                   iconText: "󰊤"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
@@ -1253,14 +1271,14 @@ Panel {
                   onClicked: Quickshell.execDetached(["xdg-open", "https://github.com/new"])
                 }
                 Button {
-                  text: "Copy login command"
-                  tooltipText: "gh auth login, for a terminal: the bar cannot ask for a password"
+                  text: root.tr("button.copyLogin")
+                  tooltipText: root.tr("tooltip.copyLogin")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
                   onClicked: {
                     Quickshell.execDetached(["wl-copy", "gh auth login"])
-                    root.lastMessage = "Copied gh auth login. Run it in a terminal, then connect."
+                    root.lastMessage = root.tr("message.copiedLogin")
                   }
                 }
               }
@@ -1268,7 +1286,7 @@ Panel {
 
             GuideStep {
               step: "2"
-              title: "Paste its URL"
+              title: root.tr("setup.step2")
               TextField {
                 id: urlField
                 width: parent.width
@@ -1289,7 +1307,7 @@ Panel {
               Row {
                 spacing: Style.spacing.sm
                 Button {
-                  text: root.busy ? "Connecting…" : "Connect"
+                  text: root.busy ? root.tr("button.connecting") : root.tr("button.connect")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
@@ -1299,8 +1317,8 @@ Panel {
                   onClicked: root.connectRepo()
                 }
                 Button {
-                  text: "Use ~/Github/omarchy-config"
-                  tooltipText: "Link the clone already on this machine"
+                  text: root.tr("button.useExisting")
+                  tooltipText: root.tr("tooltip.useExisting")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
@@ -1315,15 +1333,15 @@ Panel {
 
             GuideStep {
               step: "3"
-              title: "Send or choose"
-              body: "Send from the first machine, choose on the others."
+              title: root.tr("setup.step3")
+              body: root.tr("setup.step3Body")
             }
           }
 
           // ---------------- Linked ----------------
           ButtonGroup {
             visible: root.configured
-            options: [{ value: "0", label: "Overview" }, { value: "1", label: "Choose" }]
+            options: [{ value: "0", label: root.tr("tab.overview") }, { value: "1", label: root.tr("tab.choose") }]
             value: String(root.activeTab)
             foreground: root.foreground
             background: "transparent"
@@ -1348,7 +1366,7 @@ Panel {
         opened: root.confirmKind !== ""
         message: root.confirmKind !== "" ? root.confirmText() : ""
         confirmText: root.confirmButtonText()
-        cancelText: "Cancel"
+        cancelText: root.tr("button.cancel")
         foreground: root.foreground
         fontFamily: root.fontFamily
         z: 20
@@ -1371,23 +1389,23 @@ Panel {
 
         ActionRow {
           icon: "󰄲"
-          title: "Choose items"
-          caption: "Pick what to apply or send"
+          title: root.tr("action.choose")
+          caption: root.tr("action.chooseHint")
           primary: root.primaryAction === "choose"
           onActivated: root.reviewChanges()
         }
         ActionRow {
           icon: "󰇚"
-          title: "Receive from repo"
-          caption: root.firstSync ? "Every safe item, after a confirm" : "Every safe update"
+          title: root.tr("action.receive")
+          caption: root.firstSync ? root.tr("action.receiveHintFirst") : root.tr("action.receiveHint")
           primary: root.primaryAction === "receive"
           enabled: !root.busy && root.syncState !== "empty"
           onActivated: root.requestReceiveAll()
         }
         ActionRow {
           icon: "󰕒"
-          title: "Send this machine"
-          caption: "Everything portable, then a report"
+          title: root.tr("action.send")
+          caption: root.tr("action.sendHint")
           primary: root.primaryAction === "send"
           enabled: !root.busy
           onActivated: root.confirmKind = "resync-local"
@@ -1398,9 +1416,9 @@ Panel {
         spacing: Style.spacing.sm
         leftPadding: Style.space(10) - Style.spacing.controlPaddingX
         Button {
-          text: "Set up apps"
+          text: root.tr("button.setUpApps")
           iconText: "󰏖"
-          tooltipText: "Install the apps saved in this profile"
+          tooltipText: root.tr("tooltip.setUpApps")
           foreground: root.foreground
           fontFamily: root.fontFamily
           fontSize: Style.font.bodySmall
@@ -1410,7 +1428,7 @@ Panel {
         }
         Button {
           visible: !!(root.status && root.status.undo_available)
-          text: "Undo last apply"
+          text: root.tr("button.undoLastApply")
           iconText: "󰕌"
           foreground: root.foreground
           fontFamily: root.fontFamily
@@ -1432,8 +1450,8 @@ Panel {
           text: {
             var r = root.lastReport
             if (!r) return ""
-            if (Number(r.files || 0) === 0) return r.direction === "apply" ? "Nothing to apply" : "Nothing new to send"
-            return (r.direction === "apply" ? "Applied" : "Sent") + " · " + r.files + (r.files === 1 ? " file" : " files") + " · " + Model.formatBytes(r.bytes)
+            if (Number(r.files || 0) === 0) return r.direction === "apply" ? root.tr("report.nothingToApply") : root.tr("report.nothingNew")
+            return root.trn(r.direction === "apply" ? "report.applied" : "report.sent", r.files).arg(Model.formatBytes(r.bytes))
           }
         }
         Column {
@@ -1445,8 +1463,8 @@ Panel {
               required property var modelData
               width: parent.width
               icon: Model.categoryIcon(modelData.category)
-              title: String(modelData.title || "")
-              detail: Model.itemsLine(modelData.items, 3)
+              title: root.categoryTitle(modelData.category, modelData.title)
+              detail: Model.itemsLine(modelData.items, 3, root.translator)
               trailing: Number(modelData.bytes || 0) > 0 ? Model.formatBytes(modelData.bytes) : ""
             }
           }
@@ -1454,7 +1472,7 @@ Panel {
 
         SectionHead {
           visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 0
-          text: root.lastReport ? ("Left out · " + root.lastReport.left_out_count) : ""
+          text: root.lastReport ? root.tr("report.leftOut").arg(root.lastReport.left_out_count) : ""
         }
         Column {
           visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 0
@@ -1476,7 +1494,7 @@ Panel {
           Text {
             visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 6
             textFormat: Text.PlainText
-            text: root.lastReport ? ((Number(root.lastReport.left_out_count) - 6) + " more") : ""
+            text: root.lastReport ? root.tr("report.more").arg(Number(root.lastReport.left_out_count) - 6) : ""
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -1492,12 +1510,12 @@ Panel {
 
         PanelSeparator { foreground: root.foreground }
         SectionHead {
-          text: "Storage"
+          text: root.tr("section.storage")
           action: Component {
             PanelActionButton {
               visible: !!(root.status.storage && root.status.storage.near_limit)
               iconText: "󰁝"
-              tooltipText: "Double the clone limit"
+              tooltipText: root.tr("tooltip.raiseClone")
               foreground: root.foreground
               fontFamily: root.fontFamily
               enabled: !root.busy
@@ -1511,26 +1529,25 @@ Panel {
         Column {
           width: parent.width
           spacing: Style.spacing.labelGap
-          InfoPair { label: "Repo files"; value: Model.formatBytes((root.status.storage || {}).worktree_bytes) }
+          InfoPair { label: root.tr("pair.repoFiles"); value: Model.formatBytes((root.status.storage || {}).worktree_bytes) }
           InfoPair {
-            label: "History"
+            label: root.tr("pair.history")
             value: {
               var s = root.status.storage || {}
-              return Model.formatBytes(s.history_bytes) + (s.partial_clone ? " · slim" : "")
+              return s.partial_clone ? root.tr("value.slim").arg(Model.formatBytes(s.history_bytes)) : Model.formatBytes(s.history_bytes)
             }
           }
           InfoPair {
-            label: "Limits"
+            label: root.tr("pair.limits")
             tone: (root.status.storage && root.status.storage.near_limit) ? root.urgent : root.foreground
             value: {
               var lim = (root.status.storage || {}).limits || {}
-              return Model.formatBytes(Number(lim.max_clone_mib || 0) * 1048576) + " clone · "
-                + Number(lim.max_file_mib || 0) + " MB a file"
+              return root.tr("value.limits").arg(Model.formatBytes(Number(lim.max_clone_mib || 0) * 1048576)).arg(Number(lim.max_file_mib || 0))
             }
           }
           InfoPair {
             visible: Number((root.status.storage || {}).cleaned_bytes || 0) > 0
-            label: "Cleaned up"
+            label: root.tr("pair.cleanedUp")
             value: Model.formatBytes((root.status.storage || {}).cleaned_bytes)
           }
         }
@@ -1543,12 +1560,12 @@ Panel {
 
         PanelSeparator { foreground: root.foreground }
         SectionHead {
-          text: "Repo"
+          text: root.tr("section.repo")
           action: Component {
             PanelActionButton {
               visible: !root.editingRepo
               iconText: "󰏫"
-              tooltipText: "Use a different repo"
+              tooltipText: root.tr("tooltip.editRepo")
               foreground: root.foreground
               fontFamily: root.fontFamily
               enabled: !root.busy
@@ -1577,7 +1594,7 @@ Panel {
           Row {
             spacing: Style.spacing.sm
             Button {
-              text: root.busy ? "Switching…" : "Save"
+              text: root.busy ? root.tr("button.switching") : root.tr("button.save")
               bordered: true
               selected: true
               foreground: root.foreground
@@ -1587,7 +1604,7 @@ Panel {
               onClicked: root.saveEditRepo()
             }
             Button {
-              text: "Cancel"
+              text: root.tr("button.cancel")
               foreground: root.foreground
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
@@ -1600,35 +1617,35 @@ Panel {
         Column {
           width: parent.width
           spacing: Style.spacing.labelGap
-          InfoPair { visible: !root.editingRepo; label: "Remote"; value: Model.repoName(root.status.repo_url) || "—" }
+          InfoPair { visible: !root.editingRepo; label: root.tr("pair.remote"); value: Model.repoName(root.status.repo_url) || "—" }
           // Ahead / behind joins the branch only when it is not zero.
           InfoPair {
-            label: "Branch"
+            label: root.tr("pair.branch")
             value: {
               var st = root.status || {}
               var v = String((st.branch || "—") + (st.head ? " @ " + st.head : ""))
               var a = Number(st.ahead || 0), b = Number(st.behind || 0)
-              if (a > 0) v += " · " + a + " ahead"
-              if (b > 0) v += " · " + b + " behind"
+              if (a > 0) v += " · " + root.tr("value.ahead").arg(a)
+              if (b > 0) v += " · " + root.tr("value.behind").arg(b)
               return v
             }
           }
-          InfoPair { label: "Last apply"; value: Model.relativeAgo(root.status.last_apply_at) }
-          InfoPair { label: "Last send"; value: Model.relativeAgo(root.status.last_publish_at) }
+          InfoPair { label: root.tr("pair.lastApply"); value: Model.relativeAgo(root.status.last_apply_at, root.translator) }
+          InfoPair { label: root.tr("pair.lastSend"); value: Model.relativeAgo(root.status.last_publish_at, root.translator) }
           InfoPair {
-            label: "Profile"
+            label: root.tr("pair.profile")
             value: {
               var bits = []
               if (root.inspect && root.inspect.theme) bits.push(root.inspect.theme.display || root.inspect.theme.slug || "")
-              if (root.inspect && root.inspect.bar && root.inspect.bar.position) bits.push(root.inspect.bar.position + " bar")
-              if (root.inspect && root.inspect.idle && root.inspect.idle.lock) bits.push("lock " + (Number(root.inspect.idle.lock) / 60) + " min")
+              if (root.inspect && root.inspect.bar && root.inspect.bar.position) bits.push(root.tr("value.bar").arg(root.inspect.bar.position))
+              if (root.inspect && root.inspect.idle && root.inspect.idle.lock) bits.push(root.tr("value.lock").arg(Number(root.inspect.idle.lock) / 60))
               return bits.filter(function(b) { return b !== "" }).join(" · ") || "—"
             }
           }
-          InfoPair { label: "Version"; value: String((root.status && root.status.plugin_version) || "1.4.0") }
+          InfoPair { label: root.tr("pair.version"); value: String((root.status && root.status.plugin_version) || "1.4.0") }
           InfoPair {
             visible: !!(root.status && root.status.fetch_error)
-            label: "Fetch"
+            label: root.tr("pair.fetch")
             tone: root.urgent
             value: String(root.status.fetch_error || "")
           }
@@ -1655,8 +1672,8 @@ Panel {
           spacing: Style.spacing.sm
 
           Button {
-            text: "Apply · " + root.applySelection.count
-            tooltipText: "Apply the ticked items here (a). A backup is made first."
+            text: root.tr("button.applyCount").arg(root.applySelection.count)
+            tooltipText: root.tr("tooltip.apply")
             foreground: root.foreground
             fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
@@ -1666,8 +1683,8 @@ Panel {
             onClicked: root.requestCatalogue("apply")
           }
           Button {
-            text: "Send · " + root.publishSelection.count
-            tooltipText: "Send the ticked items to the repo (p)"
+            text: root.tr("button.sendCount").arg(root.publishSelection.count)
+            tooltipText: root.tr("tooltip.send")
             foreground: root.foreground
             fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
@@ -1676,8 +1693,8 @@ Panel {
           }
           Button {
             visible: Model.pickedCount(root.catalogueEntries, root.catPicks) > 0
-            text: "Clear"
-            tooltipText: "Untick all"
+            text: root.tr("button.clear")
+            tooltipText: root.tr("tooltip.clear")
             foreground: root.dim
             fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
@@ -1691,7 +1708,7 @@ Panel {
         visible: root.conflictFiles.length > 0
         width: parent.width
         spacing: Style.space(6)
-        SectionHead { text: "Git conflicts"; tone: root.urgent }
+        SectionHead { text: root.tr("section.conflicts"); tone: root.urgent }
         Repeater {
           model: root.conflictFiles
           ConflictRow {
@@ -1708,7 +1725,7 @@ Panel {
         topPadding: Style.space(8)
         bottomPadding: Style.space(8)
         textFormat: Text.PlainText
-        text: root.busy ? "Reading the repo…" : "Nothing to list yet. Press r to refresh."
+        text: root.busy ? root.tr("choose.reading") : root.tr("choose.empty")
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -1765,7 +1782,7 @@ Panel {
                 Text {
                   Layout.fillWidth: true
                   textFormat: Text.PlainText
-                  text: catBlock.modelData.title
+                  text: root.categoryTitle(catBlock.modelData.id, catBlock.modelData.title)
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -1776,7 +1793,7 @@ Panel {
                   Layout.maximumWidth: catHead.width * 0.45
                   textFormat: Text.PlainText
                   // Open, the rows show each state, so the meta is for closed categories.
-                  text: catBlock.expanded ? "" : Model.categorySummary(catBlock.modelData, catBlock.picked)
+                  text: catBlock.expanded ? "" : Model.categorySummary(catBlock.modelData, catBlock.picked, root.translator)
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1785,7 +1802,7 @@ Panel {
                 PanelActionButton {
                   visible: catBlock.expanded && catBlock.modelData.to_apply > 0
                   iconText: "󰄹"
-                  tooltipText: "Tick all to apply"
+                  tooltipText: root.tr("tooltip.tickAll")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   Layout.alignment: Qt.AlignVCenter
@@ -1833,7 +1850,7 @@ Panel {
           anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
-          text: root.hiddenCount + (root.hiddenCount === 1 ? " item ignored" : " items ignored")
+          text: root.trn("choose.ignored", root.hiddenCount)
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -1843,7 +1860,7 @@ Panel {
           id: unhideBtn
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          text: "Unhide all"
+          text: root.tr("button.unhideAll")
           foreground: root.foreground
           fontFamily: root.fontFamily
           fontSize: Style.font.caption
@@ -1861,7 +1878,7 @@ Panel {
           anchors.leftMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
-          text: "Show unchanged"
+          text: root.tr("choose.showUnchanged")
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -1954,7 +1971,7 @@ Panel {
     // one line per item.
     readonly property string hoverText: {
       var d = String(entry.detail || "")
-      if (runsCode) d = (d ? d + "\n" : "") + "Runs code here"
+      if (runsCode) d = (d ? d + "\n" : "") + root.tr("row.runsCode")
       return d
     }
 
@@ -2032,7 +2049,7 @@ Panel {
       StateBadge {
         Layout.alignment: Qt.AlignVCenter
         // A ticked "Not picked" item is no longer that: it reads Picked.
-        text: rowRoot.picked && rowRoot.entryState === "not-picked" ? "Picked" : Model.catalogueStateShort(rowRoot.entryState)
+        text: rowRoot.picked && rowRoot.entryState === "not-picked" ? root.tr("state.picked") : Model.catalogueStateShort(rowRoot.entryState, root.translator)
         tone: Model.stateTone(rowRoot.entryState) === "urgent" ? root.urgent
           : (Model.stateTone(rowRoot.entryState) === "dim" && !rowRoot.picked ? root.dim : root.foreground)
       }
@@ -2089,7 +2106,7 @@ Panel {
         elide: Text.ElideMiddle
       }
       Button {
-        text: "Keep mine"
+        text: root.tr("button.keepMine")
         foreground: root.foreground
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
@@ -2097,7 +2114,7 @@ Panel {
         onClicked: root.resolveConflict(conflictRow.path, "ours")
       }
       Button {
-        text: "Take repo's"
+        text: root.tr("button.takeRepo")
         foreground: root.foreground
         fontFamily: root.fontFamily
         fontSize: Style.font.caption

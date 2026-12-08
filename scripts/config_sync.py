@@ -1522,7 +1522,15 @@ def is_bundled_path(rel: str) -> bool:
         or rel.startswith("omarchy/branding/")
         or rel.startswith("omarchy/extensions/")
         or rel.startswith("bin/")
+        or is_skill_payload(rel)
     )
+
+
+def is_skill_payload(rel: str) -> bool:
+    """A skill's scripts and config (anything but its Markdown): opt-in only,
+    like plugins, because a skill can run them."""
+    parts = rel.split("/")
+    return len(parts) >= 5 and parts[0] == "ai" and parts[2] == "skills" and not rel.lower().endswith(".md")
 
 
 def is_executable_payload(rel: str) -> bool:
@@ -1571,10 +1579,11 @@ def is_hidden_item(kind: str, item_id: str, hidden_keys: set[str]) -> bool:
     return False
 
 
-def iter_files(root: Path, links: list[Path] | None = None) -> list[Path]:
+def iter_files(root: Path, links: list[Path] | None = None, ignored: list[Path] | None = None) -> list[Path]:
     """Regular files under root, skipping dot-names, caches and symlinks. With
     `links`, symlinked files and folders found on the way are collected there
-    so callers can report them instead of dropping them silently."""
+    so callers can report them instead of dropping them silently; with
+    `ignored`, so are the hidden files and cache or dependency folders."""
     if root.is_symlink() or os.path.islink(root):
         # os.walk(top) descends into a symlinked top directory even with
         # followlinks=False; refuse it so a repo cannot alias a config dir
@@ -1592,6 +1601,12 @@ def iter_files(root: Path, links: list[Path] | None = None) -> list[Path]:
                 for d in dirnames
                 if not d.startswith(".") and os.path.islink(os.path.join(dirpath, d))
             )
+        if ignored is not None:
+            ignored.extend(
+                Path(dirpath) / d
+                for d in dirnames
+                if (d in SKIP_DIR_NAMES or d.startswith(".")) and not os.path.islink(os.path.join(dirpath, d))
+            )
         dirnames[:] = [
             d
             for d in dirnames
@@ -1601,6 +1616,8 @@ def iter_files(root: Path, links: list[Path] | None = None) -> list[Path]:
         ]
         for name in filenames:
             if name.startswith(".") and name not in {MARKER_NAME}:
+                if ignored is not None and not os.path.islink(os.path.join(dirpath, name)):
+                    ignored.append(Path(dirpath) / name)
                 continue
             if is_skipped_file(name):
                 continue
@@ -1691,6 +1708,19 @@ def check_repo_size(repo: Path) -> None:
             + ", or move big videos out of the themes.",
             extra={"limit": "max_clone_mib", "suggested_mib": suggested},
         )
+
+
+def _starts_with_shebang(path: Path) -> bool:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        return os.read(fd, 2) == b"#!"
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def collect_inventory(ctx: Context, repo: Path, skipped: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -1861,26 +1891,69 @@ def collect_inventory(ctx: Context, repo: Path, skipped: list[dict[str, Any]] | 
     for rel in PACKAGE_RELS:
         add(rel, ctx.package_cache / Path(rel).name, repo / rel, "apps")
 
-    # Only instruction/configuration Markdown, never sessions, plans or credentials.
+    # Instruction Markdown at the top of each AI folder, Markdown in agents,
+    # commands, rules and memories, and whole skill folders (their scripts and
+    # config travel with them). Never sessions, plans or credentials: those
+    # live outside these folders, and hidden files inside them stay here.
     for root in AI_ROOTS:
         local_root = ctx.home / root
         repo_root = repo / "ai" / root[1:]
+        prefix = f"ai/{root[1:]}/"
         rels: set[str] = set()
         for base in (local_root, repo_root):
+            is_local = base == local_root
             if base.is_dir() and not base.is_symlink():
                 rels.update(p.name for p in base.glob("*.md") if p.is_file() and not p.is_symlink())
             for directory in AI_DIRS:
-                rels.update(rel_posix(p, base) for p in iter_files(base / directory) if p.suffix.lower() == ".md")
+                links: list[Path] | None = [] if (is_local and skipped is not None) else None
+                ignored: list[Path] | None = [] if (is_local and skipped is not None) else None
+                for p in iter_files(base / directory, links=links, ignored=ignored):
+                    rel = rel_posix(p, base)
+                    if directory == "skills" or p.suffix.lower() == ".md":
+                        rels.add(rel)
+                    elif is_local:
+                        skip(prefix + rel, f"only Markdown is synced from {directory}/; skills travel whole")
+                for link in links or []:
+                    skip(prefix + rel_posix(link, base), "it is a symbolic link; links are not copied")
+                for hidden in ignored or []:
+                    rel = rel_posix(hidden, base)
+                    if hidden.is_dir():
+                        reason = (
+                            "a hidden folder; hidden files are not copied"
+                            if hidden.name.startswith(".")
+                            else "a dependency or cache folder; rebuild it on each machine"
+                        )
+                        skip(prefix + rel + "/", reason)
+                    else:
+                        skip(prefix + rel, "a hidden file; hidden files are not copied (they often hold secrets)")
         for rel in sorted(rels):
-            name = f"ai/{root[1:]}/{rel}"
-            add(name, local_root / rel, repo_root / rel, "ai")
+            add(prefix + rel, local_root / rel, repo_root / rel, "ai")
 
+    # Helper scripts: whatever the repo has, plus every script in
+    # ~/.local/bin. Compiled programs, links and folders are listed, not sent.
     bin_names: set[str] = set()
     repo_bin = repo / "bin"
     if repo_bin.is_dir():
         bin_names.update(p.name for p in repo_bin.iterdir() if p.is_file() and not is_skipped_file(p.name))
+    local_bin = ctx.local_bin
+    if local_bin.is_dir() and not local_bin.is_symlink():
+        for p in sorted(local_bin.iterdir()):
+            name = p.name
+            if name in bin_names or is_skipped_file(name):
+                continue
+            if os.path.islink(p):
+                skip(f"bin/{name}", "it is a symbolic link; links are not copied")
+            elif p.is_dir():
+                skip(f"bin/{name}/", "a folder; only scripts directly in ~/.local/bin are synced")
+            elif name.startswith("."):
+                skip(f"bin/{name}", "a hidden file; hidden files are not copied (they often hold secrets)")
+            elif p.is_file():
+                if _starts_with_shebang(p):
+                    bin_names.add(name)
+                else:
+                    skip(f"bin/{name}", "a compiled program, not a script; install it on each machine")
     for name in sorted(bin_names):
-        add(f"bin/{name}", ctx.local_bin / name, repo_bin / name, "bin")
+        add(f"bin/{name}", local_bin / name, repo_bin / name, "bin")
 
     local_theme = ctx.theme_name_path
     repo_theme = repo / THEME_REL
@@ -2810,7 +2883,11 @@ def build_catalogue(
                 detail_bits.append("active in the repo")
         portable = all(r.get("portable", True) for r in rows)
         hidden = bool(changed) and all(r.get("hidden") for r in changed)
-        runs_code = g["category"] in {"plugins", "hooks", "scripts"} or entry_id in {"extensions", "omarchy-agents"}
+        runs_code = (
+            g["category"] in {"plugins", "hooks", "scripts"}
+            or entry_id in {"extensions", "omarchy-agents"}
+            or any(is_skill_payload(r["path"]) for r in rows)
+        )
         entries.append(
             {
                 "id": entry_id,
@@ -3414,9 +3491,45 @@ def build_report(
     }
 
 
-def publish_left_out(diff: dict[str, Any], chosen_paths: set[str], include_machine: bool) -> list[dict[str, Any]]:
-    """Local changes a publish did not send because of a rule, not a choice."""
+HELD_BACK_UNSYNCED = (
+    "the repo has a different version and this machine has not synced it before, "
+    "so Send did not replace it; pick a side in Choose items"
+)
+HELD_BACK_REPO_NEWER = "the repo has a newer version from another machine; receive it, or pick a side in Choose items"
+
+
+def full_send_outgoing() -> set[str]:
+    """What Send this machine overwrites in the repo. Never a file that only
+    differs with no common history (a never-synced machine's own copy): the
+    repo stays the source of truth until the owner picks a side."""
+    return {"local", "added-local", "both"}
+
+
+def publish_left_out(
+    diff: dict[str, Any], chosen_paths: set[str], include_machine: bool, full_send: bool = False
+) -> list[dict[str, Any]]:
+    """Local changes a publish did not send because of a rule, not a choice.
+    After a full Send it also names what the repo kept because it is newer or
+    because this machine never synced it."""
     out = list(diff.get("skipped") or [])
+    if full_send:
+        for f in diff.get("files") or []:
+            if f["path"] in chosen_paths or f.get("hidden") or not (f.get("local_exists") and f.get("repo_exists")):
+                continue
+            if not (f.get("portable", True) or include_machine) or f.get("local_hash") == f.get("repo_hash"):
+                continue
+            if f.get("status") == "differs":
+                out.append({"path": f["path"], "reason": HELD_BACK_UNSYNCED, "bytes": 0})
+            elif f.get("status") == "repo":
+                out.append({"path": f["path"], "reason": HELD_BACK_REPO_NEWER, "bytes": 0})
+        for sc in diff.get("shortcuts") or []:
+            if sc.get("hidden"):
+                continue
+            label = "hypr/bindings.lua: " + str(sc.get("keys") or "")
+            if sc.get("status") == "differs":
+                out.append({"path": label, "reason": HELD_BACK_UNSYNCED, "bytes": 0})
+            elif sc.get("status") == "repo":
+                out.append({"path": label, "reason": HELD_BACK_REPO_NEWER, "bytes": 0})
     for f in diff.get("files") or []:
         if f["path"] in chosen_paths or not f.get("local_exists"):
             continue
@@ -3596,7 +3709,11 @@ def rollup_sync_state(git_fields: dict[str, Any], counts: dict[str, int], has_ba
     return "in-sync"
 
 
-def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
+def build_snapshot(ctx: Context, fetch: bool = False, integrate: bool = True) -> dict[str, Any]:
+    """Status, inventory and catalogue. With integrate=False (the background
+    update check) origin is fetched but not merged: a slim clone then gets
+    only commits and folder listings, and no file contents, until the owner
+    refreshes, receives or applies."""
     state = load_state(ctx)
     if not state.get("clone_path"):
         return ok(
@@ -3620,7 +3737,8 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
     if fetch and state.get("repo_url") and not Path(state.get("repo_url", "")).exists():
         fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
     git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    if integrate:
+        git_fields = integrate_remote(repo, git_fields)
     validation = validate_repo(repo)
     empty = is_seedable_empty(repo)
     inspect = inspect_repo(ctx, repo, prefer_local=empty)
@@ -3701,7 +3819,7 @@ def storage_status(ctx: Context, repo: Path) -> dict[str, Any]:
 
 
 def cmd_snapshot(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
-    return build_snapshot(ctx, fetch=bool(args.fetch))
+    return build_snapshot(ctx, fetch=bool(args.fetch), integrate=not getattr(args, "check_only", False))
 
 
 def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -3728,6 +3846,9 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     clone_path = ctx.default_clone
     existing_state = load_state(ctx)
     previous_clone: Path | None = None
+    if clone_path.exists() and _clone_is_unfinished(clone_path):
+        # Left by an interrupted first download in an older version.
+        _remove_managed_clone(ctx, clone_path)
     if clone_path.exists() and (clone_path / ".git").exists():
         current_origin = git_out(clone_path, "remote", "get-url", "origin")
         same = (
@@ -3747,33 +3868,16 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             previous_clone = ctx.state_dir / f"repo.bak.{int(time.time())}"
             clone_path.rename(previous_clone)
             clone_path = ctx.default_clone
-            result = run_git(
-                None,
-                [*git_cred_config_args(cred_file), "clone", "--progress", "--filter=blob:none", "--", clean_url, str(clone_path)],
-                timeout=CLONE_TIMEOUT,
-                cwd=ctx.state_dir,
-                disk_root=clone_path,
-                network=True,
-            )
-            if result.returncode != 0:
-                _remove_managed_clone(ctx, clone_path)
-                if previous_clone.exists():
+            try:
+                _clone_managed(ctx, cred_file, clean_url, clone_path)
+            except BaseException:
+                if previous_clone.exists() and not ctx.default_clone.exists():
                     previous_clone.rename(ctx.default_clone)
-                raise SyncError(git_error_message(["clone", clean_url], result))
+                raise
             persist_git_credential_helper(clone_path, cred_file)
     else:
         _remove_managed_clone(ctx, clone_path)
-        result = run_git(
-            None,
-            [*git_cred_config_args(cred_file), "clone", "--progress", "--filter=blob:none", "--", clean_url, str(clone_path)],
-            timeout=CLONE_TIMEOUT,
-            cwd=ctx.state_dir,
-            disk_root=clone_path,
-            network=True,
-        )
-        if result.returncode != 0:
-            _remove_managed_clone(ctx, clone_path)
-            raise SyncError(git_error_message(["clone", clean_url], result))
+        _clone_managed(ctx, cred_file, clean_url, clone_path)
         persist_git_credential_helper(clone_path, cred_file)
 
     try:
@@ -3786,6 +3890,37 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         if previous_clone is not None and previous_clone.exists() and not ctx.default_clone.exists():
             previous_clone.rename(ctx.default_clone)
         raise
+
+
+def _clone_managed(ctx: Context, cred_file: Path | None, clean_url: str, clone_path: Path) -> None:
+    """Clone into the plugin-managed path. Any failure (git error, a stall,
+    a timeout, a disk budget) removes whatever the clone left behind, so a
+    Retry starts from nothing instead of a .git whose HEAD never got set."""
+    try:
+        result = run_git(
+            None,
+            [*git_cred_config_args(cred_file), "clone", "--progress", "--filter=blob:none", "--", clean_url, str(clone_path)],
+            timeout=CLONE_TIMEOUT,
+            cwd=ctx.state_dir,
+            disk_root=clone_path,
+            network=True,
+        )
+    except BaseException:
+        _remove_managed_clone(ctx, clone_path)
+        raise
+    if result.returncode != 0:
+        _remove_managed_clone(ctx, clone_path)
+        raise SyncError(git_error_message(["clone", clean_url], result))
+
+
+def _clone_is_unfinished(clone: Path) -> bool:
+    """git clone writes HEAD as refs/heads/.invalid until it knows the remote's
+    branch; a clone interrupted before then still has it."""
+    try:
+        head = (clone / ".git" / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return head == "ref: refs/heads/.invalid"
 
 
 def finish_connect(ctx: Context, repo: Path, repo_url: str, using_existing: bool, fetch: bool) -> dict[str, Any]:
@@ -3870,12 +4005,16 @@ def copy_mapped_file(
                 raise SyncError(f"Refusing to copy {src}: it resolves outside {src_root}")
         # Only helper-script and hook trees — both explicit opt-in — ever get the
         # executable bit; a script smuggled anywhere else lands non-executable.
+        # A skill's own scripts keep the bit they had at the source, in both
+        # directions, so git records it and the other machine gets it back.
+        source_exec = bool(st.st_mode & stat.S_IXUSR)
         target_mode = (
             0o755
             if (
                 direction == "apply"
                 and (item["path"].startswith("bin/") or item["path"].startswith("omarchy/hooks/"))
             )
+            or ((item["path"].startswith("bin/") or is_skill_payload(item["path"])) and source_exec)
             else 0o600
         )
         if dst_root is not None:
@@ -4547,7 +4686,7 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         chosen = [i for i in chosen if i["path"] != "hypr/bindings.lua"]
     if dry_run:
         # A preview: nothing is copied, committed, pushed or recorded.
-        left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine))
+        left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
         return dry_run_preview("publish", chosen, shortcut_keys, diff, left_out, git_fields)
     if not chosen and not shortcut_keys:
         if args.push and git_fields["ahead"] and not git_fields["behind"]:
@@ -4565,7 +4704,7 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         snap = build_snapshot(ctx, fetch=False)
         snap["published"] = []
         snap["removed"] = []
-        left_out = publish_left_out(diff, set(), bool(args.include_machine))
+        left_out = publish_left_out(diff, set(), bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
         snap["report"] = build_report("publish", [], diff, left_out)
         snap["message"] = "Nothing to publish: the repo already has this machine's portable setup." + (
             f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} left out on purpose (see the report)." if left_out else ""
@@ -4634,6 +4773,11 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     for item in post:
         if item["local_exists"] and item["repo_exists"] and item["local_hash"] == item["repo_hash"] and item["local_hash"]:
             hashes[item["path"]] = item["local_hash"]
+        elif item["path"] == "hypr/bindings.lua" and shortcut_keys and item["local_hash"]:
+            # Only some shortcuts were merged into the repo's file: this
+            # machine agreed with it as its own file stands, so the repo's
+            # other shortcuts read as incoming, not as a change made here.
+            hashes[item["path"]] = item["local_hash"]
         elif item["path"] in published:
             live = sha256_file(Path(item["repo_path"]), within=repo)
             if live:
@@ -4650,7 +4794,7 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     snap["published"] = published
     snap["committed"] = committed
     snap["pushed"] = pushed
-    left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine))
+    left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
     snap["report"] = build_report(
         "publish", [p for p in published if p != "hypr/bindings.lua" or not shortcut_keys], diff, left_out, shortcut_keys
     )
@@ -4704,8 +4848,7 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     diff = annotate_diff(ctx, repo, state)
     incoming = {"repo", "added-repo", "differs", "both"}
-    outgoing = {"local", "added-local", "differs", "both"}
-    wanted_status = incoming if side == "repo" else outgoing
+    wanted_status = incoming if side == "repo" else full_send_outgoing()
 
     files = [
         item["path"]
@@ -4720,6 +4863,10 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         for item in (diff.get("shortcuts") or [])
         if not item.get("hidden") and item.get("status") in wanted_status
     ]
+    if side == "local" and diff.get("shortcuts"):
+        # Shortcuts travel one by one through the merge; sending the whole
+        # bindings.lua would drop the ones only the repo has.
+        files = [f for f in files if f != "hypr/bindings.lua"]
     # Files are selected individually above; expanding plugin bundles here
     # would also include deletions that were never explicitly selected.
     plugins: list[str] = []
@@ -4763,7 +4910,7 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         snap = build_snapshot(ctx, fetch=False)
         # Still say what was left out and why: a machine whose only new things
         # are a too-big video or a symlink must not hear just "nothing to do".
-        left_out = publish_left_out(diff, set(), bool(args.include_machine))
+        left_out = publish_left_out(diff, set(), bool(args.include_machine), full_send=True)
         snap["published"] = []
         snap["report"] = build_report("publish", [], diff, left_out)
         snap["message"] = "Nothing new to send: the repo already has this machine's portable setup." + (
@@ -5413,6 +5560,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("args", nargs="*")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="snapshot --fetch: learn what is new without updating the clone (downloads no file contents)",
+    )
     parser.add_argument("--push", action="store_true")
     parser.add_argument("--include-machine", action="store_true")
     parser.add_argument("--files", default=None)

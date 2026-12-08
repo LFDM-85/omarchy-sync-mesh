@@ -11,7 +11,7 @@ You do this **once**. After that, the tray icon is Receive / Send.
 The files this plugin syncs are yours, not a theme pack. They can include:
 
 - personal keybindings and menu customizations
-- helper scripts under `~/.local/bin`
+- helper scripts under `~/.local/bin` (scripts only; compiled programs and links are listed, not sent)
 - automation hooks that run on boot or after updates
 - hostnames, display names, and paths that identify you
 
@@ -130,7 +130,7 @@ After that, daily life is:
 
 When the badge lights up, open the panel: **Receive from repo** brings the repo's updates here (it stops and asks when this machine changed too), **Send this machine** publishes this machine, and **Choose items** applies or sends only some items. Unticked items stay as they are on that machine.
 
-All user themes under `~/.config/omarchy/themes/`, including wallpapers and videos, are included; each theme is its own item. The active theme is an item too; applying it runs `omarchy theme set` on the other machine. The README lists the AI Markdown directories and size limits.
+All user themes under `~/.config/omarchy/themes/`, including wallpapers and videos, are included; each theme is its own item. The active theme is an item too; applying it runs `omarchy theme set` on the other machine. The README lists the AI folders (whole skill folders, Markdown elsewhere) and size limits.
 
 Both machines should use the **same Sync Mesh version** (shown in the Overview tab). Update with `omarchy plugin update lfdm85.omarchy-sync-mesh --yes`, then restart the shell if prompted. Removing the plugin also forgets the linked repo, so a reinstall starts at Connect.
 

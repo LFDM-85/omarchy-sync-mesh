@@ -394,15 +394,25 @@ function countBy(files, statuses) {
   return filesByStatus(files, statuses).length
 }
 
-function relativeAgo(iso) {
-  if (!iso) return "never"
+// Text helpers take an optional translator `tr` ({ t(key) } from the panel's
+// catalog). Without one, or for a key the catalog lacks, they return English.
+function tx(tr, key, english) {
+  if (tr && tr.t) {
+    var s = tr.t(key)
+    if (s && s !== key) return s
+  }
+  return english
+}
+
+function relativeAgo(iso, tr) {
+  if (!iso) return tx(tr, "time.never", "never")
   var then = Date.parse(iso)
   if (!isFinite(then)) return iso
   var seconds = Math.max(0, Math.floor((Date.now() - then) / 1000))
-  if (seconds < 60) return "just now"
-  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago"
-  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago"
-  return Math.floor(seconds / 86400) + "d ago"
+  if (seconds < 60) return tx(tr, "time.justNow", "just now")
+  if (seconds < 3600) return tx(tr, "time.minutes", "%1m ago").replace("%1", Math.floor(seconds / 60))
+  if (seconds < 86400) return tx(tr, "time.hours", "%1h ago").replace("%1", Math.floor(seconds / 3600))
+  return tx(tr, "time.days", "%1d ago").replace("%1", Math.floor(seconds / 86400))
 }
 
 // ---------------------------------------------------------------- catalogue
@@ -508,8 +518,13 @@ function leftOutLines(report, limit) {
   return out
 }
 
-function catalogueStateShort(state) {
-  switch (String(state || "")) {
+function catalogueStateShort(state, tr) {
+  var key = String(state || "")
+  if (tr && key) {
+    var translated = tx(tr, "state." + key, "")
+    if (translated) return translated
+  }
+  switch (key) {
     case "same": return "Same"
     case "new": return "New"
     case "update": return "Update"
@@ -554,25 +569,27 @@ function categoryIcon(category) {
 }
 
 // "a, b, c +2 more"
-function itemsLine(items, limit) {
+function itemsLine(items, limit, tr) {
   var list = items || []
   var n = limit || 4
   var head = list.slice(0, n).join(", ")
-  return list.length > n ? head + " +" + (list.length - n) + " more" : head
+  return list.length > n ? tx(tr, "list.more", "%1 +%2 more").replace("%1", head).replace("%2", list.length - n) : head
 }
 
 // One caption under a category title: only the counts that matter.
-function categorySummary(cat, picked) {
+function categorySummary(cat, picked, tr) {
   // Short meta: what the repo brings, what this machine could send, what is
   // ticked. Items left out on purpose earlier are not news, so they only
   // show when nothing else does.
   var parts = []
   var notPicked = Number(cat.not_picked || 0)
   var toApply = Number(cat.to_apply || 0) - notPicked
-  if (toApply > 0) parts.push(toApply + " to apply")
-  if (Number(cat.to_publish || 0) > 0) parts.push(cat.to_publish + " to send")
-  if (Number(picked || 0) > 0) parts.push(picked + " ticked")
-  if (parts.length === 0) parts.push(notPicked > 0 ? notPicked + " not picked" : cat.in_repo + " in repo · all the same")
+  if (toApply > 0) parts.push(tx(tr, "category.toApply", "%1 to apply").replace("%1", toApply))
+  if (Number(cat.to_publish || 0) > 0) parts.push(tx(tr, "category.toSend", "%1 to send").replace("%1", cat.to_publish))
+  if (Number(picked || 0) > 0) parts.push(tx(tr, "category.ticked", "%1 ticked").replace("%1", picked))
+  if (parts.length === 0) parts.push(notPicked > 0
+    ? tx(tr, "category.notPicked", "%1 not picked").replace("%1", notPicked)
+    : tx(tr, "category.allSame", "%1 in repo · all the same").replace("%1", cat.in_repo))
   return parts.join(" · ")
 }
 

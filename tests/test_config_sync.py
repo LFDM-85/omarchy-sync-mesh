@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -2667,3 +2668,208 @@ class DryRunAndSyncStateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def bare_remote(env: TempHome, name: str = "remote.git") -> Path:
+    remote = env.home / name
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    return remote
+
+
+class UsableCheckReproducerTests(unittest.TestCase):
+    """The independent usable check's reproducers, one per break."""
+
+    def test_send_carries_whole_skill_folders_and_bin_scripts_and_lists_the_rest(self) -> None:
+        # Break 1: on the server, a skill with scripts/run.sh + config.json and
+        # ~/.local/bin/mytool; Send this machine must carry them, and every
+        # file it does not carry must be in Left out with a reason.
+        with TempHome() as server, TempHome() as laptop:
+            remote = bare_remote(server)
+            skill = server.home / ".claude" / "skills" / "newskill"
+            write(skill / "SKILL.md", "# New skill\n")
+            write(skill / "scripts" / "run.sh", "#!/bin/sh\necho run\n")
+            os.chmod(skill / "scripts" / "run.sh", 0o755)
+            write(skill / "config.json", '{"mode": "fast"}\n')
+            write(skill / ".env", "TOKEN=not-synced\n")
+            write(skill / "node_modules" / "dep" / "index.js", "module.exports = 1\n")
+            bin_dir = server.ctx.local_bin
+            write(bin_dir / "mytool", "#!/bin/sh\necho tool\n")
+            os.chmod(bin_dir / "mytool", 0o755)
+            (bin_dir / "compiled").write_bytes(b"\x7fELF" + bytes(64))
+            os.symlink("/usr/bin/true", bin_dir / "shim")
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(server.ctx, argparse_ns(args=["file://" + str(remote)]))
+                sent = cs.cmd_resync(server.ctx, argparse_ns(side="local"))
+            self.assertTrue(sent["ok"], sent)
+            clone = server.ctx.default_clone
+            for rel in (
+                "ai/claude/skills/newskill/SKILL.md",
+                "ai/claude/skills/newskill/scripts/run.sh",
+                "ai/claude/skills/newskill/config.json",
+                "bin/mytool",
+            ):
+                self.assertTrue((clone / rel).is_file(), rel)
+            self.assertFalse((clone / "ai/claude/skills/newskill/.env").exists())
+            self.assertFalse((clone / "bin/compiled").exists())
+            reasons = {x["path"]: x["reason"] for x in sent["report"]["left_out"]}
+            self.assertIn("hidden", reasons["ai/claude/skills/newskill/.env"])
+            self.assertIn("ai/claude/skills/newskill/node_modules/", reasons)
+            self.assertIn("compiled", reasons["bin/compiled"])
+            self.assertIn("symbolic link", reasons["bin/shim"])
+            mode = git(clone, "ls-files", "-s", "ai/claude/skills/newskill/scripts/run.sh").stdout.split()[0]
+            self.assertEqual(mode, "100755", "the script keeps its executable bit in the repo")
+
+            # A new machine picks the skill and the tool: both land runnable.
+            cs.cmd_connect(laptop.ctx, argparse_ns(args=["file://" + str(remote)]))
+            snap = cs.cmd_snapshot(laptop.ctx, argparse_ns())
+            entries = {e["id"]: e for e in snap["diff"]["catalogue"]["entries"]}
+            self.assertTrue(entries["ai:claude/skills/newskill"]["runs_code"])
+            self.assertEqual(entries["ai:claude/skills/newskill"]["files"], 3)
+            applied = cs.cmd_apply(laptop.ctx, argparse_ns(explicit=True, item=["ai:claude/skills/newskill", "bin:mytool"]))
+            self.assertTrue(applied["ok"], applied)
+            run_sh = laptop.home / ".claude" / "skills" / "newskill" / "scripts" / "run.sh"
+            self.assertTrue(os.access(run_sh, os.X_OK))
+            self.assertTrue((laptop.home / ".claude" / "skills" / "newskill" / "config.json").is_file())
+            self.assertTrue(os.access(laptop.ctx.local_bin / "mytool", os.X_OK))
+
+    def test_a_stalled_first_download_leaves_no_clone_behind(self) -> None:
+        # Break 2: the clone stalls after git created .git (HEAD still
+        # refs/heads/.invalid). Retry must start clean and track origin.
+        with TempHome() as env:
+            source = make_config_repo(env.home / "source")
+            origin = env.home / "origin.git"
+            subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], check=True)
+            real_run_git = cs.run_git
+            calls = {"n": 0}
+
+            def stalling(repo, args, **kw):
+                if "clone" in args and calls["n"] == 0:
+                    calls["n"] += 1
+                    target = Path(args[-1])
+                    subprocess.run(["git", "init", "-q", str(target)], check=True)
+                    (target / ".git" / "HEAD").write_text("ref: refs/heads/.invalid\n")
+                    raise cs.SyncError("Download stalled: nothing arrived for 90 seconds. Partial downloads were cleaned up.")
+                return real_run_git(repo, args, **kw)
+
+            with patch.object(cs, "run_git", stalling):
+                with self.assertRaises(cs.SyncError):
+                    cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(origin)]))
+            self.assertFalse(env.ctx.default_clone.exists(), "a failed clone must not stay behind")
+
+            snap = cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(origin)]))
+            self.assertTrue(snap["ok"], snap)
+            clone = env.ctx.default_clone
+            self.assertEqual(git(clone, "symbolic-ref", "HEAD").stdout.strip(), "refs/heads/main")
+            self.assertTrue((clone / "hypr" / "looknfeel.lua").is_file())
+
+    def test_connect_repairs_a_clone_left_broken_by_an_older_version(self) -> None:
+        # A machine that already hit break 2 has a clone whose HEAD is
+        # refs/heads/.invalid; connecting again must replace it.
+        with TempHome() as env:
+            source = make_config_repo(env.home / "source")
+            origin = env.home / "origin.git"
+            subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], check=True)
+            clone = env.ctx.default_clone
+            clone.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q", str(clone)], check=True)
+            git(clone, "remote", "add", "origin", "file://" + str(origin))
+            (clone / ".git" / "HEAD").write_text("ref: refs/heads/.invalid\n")
+            snap = cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(origin)]))
+            self.assertTrue(snap["ok"], snap)
+            self.assertEqual(git(clone, "symbolic-ref", "HEAD").stdout.strip(), "refs/heads/main")
+            self.assertTrue((clone / "hypr" / "looknfeel.lua").is_file())
+
+    def test_a_new_machines_first_send_does_not_replace_the_repo(self) -> None:
+        # Break 3: machine B, never synced, with its own versions of files the
+        # repo already has, runs Send this machine.
+        with TempHome() as server, TempHome() as b:
+            remote = bare_remote(server)
+            write(server.ctx.config_hypr / "looknfeel.lua", "rounding = 4\n")
+            write(server.home / ".claude" / "CLAUDE.md", "# Server rules\n")
+            write(server.ctx.config_hypr / "bindings.lua", 'o.bind("SUPER + A", "Server app", "true")\n')
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(server.ctx, argparse_ns(args=["file://" + str(remote)]))
+                self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+
+                write(b.ctx.config_hypr / "looknfeel.lua", "rounding = 20\n")
+                write(b.home / ".claude" / "CLAUDE.md", "# Laptop rules\n")
+                write(b.ctx.config_hypr / "bindings.lua", 'o.bind("SUPER + B", "Laptop app", "true")\n')
+                write(b.ctx.config_hypr / "autostart.lua", "-- only on the laptop\n")
+                cs.cmd_connect(b.ctx, argparse_ns(args=["file://" + str(remote)]))
+                first = cs.cmd_resync(b.ctx, argparse_ns(side="local"))
+                self.assertTrue(first["ok"], first)
+                reasons = {x["path"]: x["reason"] for x in first["report"]["left_out"]}
+                for rel in ("hypr/looknfeel.lua", "ai/claude/CLAUDE.md"):
+                    self.assertIn("Choose", reasons.get(rel, ""), rel)
+                second = cs.cmd_resync(b.ctx, argparse_ns(side="local"))
+                self.assertTrue(second["ok"], second)
+                self.assertNotEqual(second.get("sync_state"), "local-ahead", second.get("status", {}).get("sync_reason"))
+
+                origin_file = lambda rel: subprocess.run(
+                    ["git", "--git-dir", str(remote), "show", "main:" + rel], capture_output=True, text=True, check=True
+                ).stdout
+                self.assertEqual(origin_file("hypr/looknfeel.lua"), "rounding = 4\n")
+                self.assertEqual(origin_file("ai/claude/CLAUDE.md"), "# Server rules\n")
+                self.assertIn("Server app", origin_file("hypr/bindings.lua"))
+                self.assertEqual(origin_file("hypr/autostart.lua"), "-- only on the laptop\n")
+
+                # B now explicitly sends its looknfeel; the server's next full
+                # Send must say the repo is newer instead of staying silent.
+                picked = cs.cmd_publish(b.ctx, argparse_ns(explicit=True, push=True, item=["file:hypr/looknfeel.lua"]))
+                self.assertTrue(picked["ok"], picked)
+                again = cs.cmd_resync(server.ctx, argparse_ns(side="local"))
+            self.assertTrue(again["ok"], again)
+            reasons = {x["path"]: x["reason"] for x in again["report"]["left_out"]}
+            self.assertIn("newer", reasons.get("hypr/looknfeel.lua", ""))
+
+    def test_the_background_update_check_downloads_no_file_contents(self) -> None:
+        # Break 4: another machine sends a theme video; this machine's
+        # periodic check must learn there is something new without
+        # downloading that video. Opening the panel (a full refresh) merges.
+        with TempHome() as server, TempHome() as laptop:
+            remote = bare_remote(server)
+            git(remote, "config", "uploadpack.allowFilter", "true")
+            write(server.ctx.config_hypr / "looknfeel.lua", "rounding = 4\n")
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(server.ctx, argparse_ns(args=["file://" + str(remote)]))
+                self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+                cs.cmd_connect(laptop.ctx, argparse_ns(args=["file://" + str(remote)]))
+                (server.ctx.user_themes / "ember").mkdir(parents=True)
+                (server.ctx.user_themes / "ember" / "loop.mp4").write_bytes(os.urandom(256 * 1024))
+                self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+            video = git(remote, "rev-parse", "main:omarchy/themes/ember/loop.mp4").stdout.strip()
+            clone = laptop.ctx.default_clone
+
+            checked = cs.cmd_snapshot(laptop.ctx, argparse_ns(fetch=True, check_only=True))
+            self.assertTrue(checked["ok"], checked)
+            self.assertEqual(checked["status"]["behind"], 1)
+            missing = git(clone, "rev-list", "--objects", "--missing=print", "origin/main").stdout
+            self.assertIn("?" + video, missing, "the check must not download the video")
+
+            opened = cs.cmd_snapshot(laptop.ctx, argparse_ns(fetch=True))
+            self.assertEqual(opened["status"]["behind"], 0)
+            self.assertTrue((clone / "omarchy" / "themes" / "ember" / "loop.mp4").is_file())
+
+
+class TranslationCatalogTests(unittest.TestCase):
+    """The panel's strings live in i18n/<language>.json, like the built-in panels."""
+
+    def test_every_key_the_panel_uses_is_in_english_and_portuguese(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        panel = (root / "Panel.qml").read_text(encoding="utf-8")
+        model = (root / "Model.js").read_text(encoding="utf-8")
+        used = set(re.findall(r'\btrn?\("([a-zA-Z0-9.-]+)"', panel))
+        used |= set(re.findall(r'\btx\(tr, "([a-zA-Z0-9.-]+)"', model))
+        used |= {"state." + s for s in re.findall(r'case "([a-z-]+)": return "', model.split("function catalogueStateShort", 1)[1].split("}\n", 1)[0])}
+        used = {k for k in used if not k.endswith(".")}
+        self.assertGreater(len(used), 100)
+        for lang in ("en", "pt"):
+            catalog = json.loads((root / "i18n" / f"{lang}.json").read_text(encoding="utf-8"))
+            missing = sorted(k for k in used if k not in catalog)
+            self.assertEqual(missing, [], f"{lang}.json lacks keys")
+            for key, value in catalog.items():
+                if isinstance(value, dict):
+                    self.assertIn("other", value, f"{lang}:{key}")
+        en = json.loads((root / "i18n" / "en.json").read_text(encoding="utf-8"))
+        pt = json.loads((root / "i18n" / "pt.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en), set(pt))

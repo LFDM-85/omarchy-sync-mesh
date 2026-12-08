@@ -29,8 +29,14 @@ It sends everything portable (Hyprland, shell and bar, terminals, themes with
 their wallpapers and videos, plugins, AI skills and agents, application lists)
 to the repo, commits and uploads it. When it finishes, the Overview tab shows what
 was sent, grouped by kind, and what was **left out and why** (a file over the
-per-file limit, a symbolic link, the display layout, an item you chose to
-ignore, Sync Mesh itself).
+per-file limit, a symbolic link, a hidden file, a compiled program in
+`~/.local/bin`, the display layout, an item you chose to ignore, Sync Mesh
+itself, and anything the repo kept because it is newer).
+
+Send never silently replaces the repo. On a machine that has never synced,
+files the repo already has in a different version are not sent; the report
+lists them so you can pick a side in **Choose items**. Files another machine
+changed since your last sync are listed too: receive them first.
 
 **On a new machine:** install the plugin, connect the same repo URL, then press
 **Choose items**. The Choose tab is a catalogue of the repo: each plugin, each
@@ -58,9 +64,12 @@ installing applications is a separate action in the panel (**Set up apps**).
 ## Big repos (themes with wallpapers and videos)
 
 - The plugin keeps a **slim clone**: it downloads the current files but not old
-  versions of every wallpaper (a git partial clone), and checking for updates
-  only transfers commits and folder listings. An existing full clone is made
-  slim on its next update.
+  versions of every wallpaper (a git partial clone). The background check every
+  10 minutes only transfers commits and folder listings, no file contents.
+  Opening the panel, Refresh, Receive and Apply bring the clone up to the
+  repo's latest version, which downloads the new files' contents, including
+  themes this machine has not picked. An existing full clone is made slim on
+  its next update.
 - Size limits measure the **files**, not git history, and can be changed:
   per file 50 MiB (up to 95, GitHub refuses files over 100 MB), per apply or
   send 4 GiB, clone 8 GiB. When a limit is hit, the message names it and the
@@ -93,17 +102,29 @@ python3 $S undo                             # undo the last apply
 python3 $S settings                         # show limits; --set key=MiB to change
 ```
 
+## Languages
+
+The panel follows the language picked under Setup > Region > Language, live.
+Its strings are in `i18n/` (English and Portuguese; others fall back to
+English). Messages and file reasons that come from the sync helper stay in
+English.
+
 ## What it syncs
 
 - Hyprland shortcuts and portable configuration
 - Omarchy shell settings, all user themes including images, hooks, extensions,
   and branding; the selected theme is applied when available
 - Portable local plugins (excluding Sync Mesh itself)
-- AI Markdown: top-level `.md` files and Markdown under `skills/`, `agents/`,
-  `commands/`, `rules/` and `memories/` in `~/.claude`, `~/.codex`,
-  `~/.agents`, `~/.gemini` and `~/.hermes`. These are stored under `ai/` in
-  the profile and restored to their original directories.
-- Terminal configuration and local helper scripts
+- AI: top-level `.md` files, whole skill folders under `skills/` (their
+  scripts and config travel with them, executable bits kept), and Markdown
+  under `agents/`, `commands/`, `rules/` and `memories/` in `~/.claude`,
+  `~/.codex`, `~/.agents`, `~/.gemini` and `~/.hermes`. These are stored under
+  `ai/` in the profile and restored to their original directories. Hidden
+  files (such as `.env`) and dependency folders (`node_modules`, caches) stay
+  on the machine and are listed in the report.
+- Terminal configuration
+- Helper scripts: every script (a file starting with `#!`) in `~/.local/bin`.
+  Compiled programs and links there are listed in the report, not sent.
 - Installed application manifests for a new-machine bootstrap
 
 Git credentials are handled by your existing SSH setup or Git credential
@@ -111,7 +132,7 @@ helper. The widget never requests or stores a GitHub password.
 
 Markdown instructions can contain private information or secrets. Review the
 profile before publishing; the plugin does not scan contents for secrets. Use a
-private repository. Sessions, plans, non-Markdown AI settings, symlinks and
+private repository. Sessions, plans, AI settings outside skill folders, symlinks and
 project-specific files outside the listed directories are not included. Files
 over the per-file limit (50 MiB by default) are left out and listed in the
 report after Send; see "Big repos" for the other limits.
