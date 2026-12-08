@@ -109,6 +109,33 @@ def make_config_repo(root: Path, *, with_monitor: bool = True) -> Path:
     return root
 
 
+_MODULE_HOME: "tempfile.TemporaryDirectory[str] | None" = None
+_MODULE_ENV: "patch.dict | None" = None
+
+
+def setUpModule() -> None:
+    # Safety net: a test that reaches cs.main() or Context.from_env() without
+    # its own home must land in a throwaway one, never the real profile.
+    global _MODULE_HOME, _MODULE_ENV
+    _MODULE_HOME = tempfile.TemporaryDirectory()
+    home = Path(_MODULE_HOME.name)
+    _MODULE_ENV = patch.dict(os.environ, {
+        "HOME": str(home),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+    })
+    _MODULE_ENV.start()
+
+
+def tearDownModule() -> None:
+    if _MODULE_ENV is not None:
+        _MODULE_ENV.stop()
+    if _MODULE_HOME is not None:
+        _MODULE_HOME.cleanup()
+
+
 class TempHome:
     def __init__(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -836,11 +863,21 @@ class InspectAndSyncTests(unittest.TestCase):
                 other.close()
 
 
+def isolated_env(env: "TempHome"):
+    """HOME and every XDG dir inside the throwaway home, restored afterwards,
+    so cs.main() can never reach the real ~/.local/share/omarchy-sync-mesh."""
+    return patch.dict(os.environ, {
+        "HOME": str(env.home),
+        "XDG_DATA_HOME": str(env.data),
+        "XDG_STATE_HOME": str(env.home / ".local" / "state"),
+        "XDG_CONFIG_HOME": str(env.home / ".config"),
+        "XDG_CACHE_HOME": str(env.home / ".cache"),
+    })
+
+
 class CliTests(unittest.TestCase):
     def test_snapshot_not_configured(self) -> None:
-        with TempHome() as env:
-            os.environ["HOME"] = str(env.home)
-            os.environ["XDG_DATA_HOME"] = str(env.data)
+        with TempHome() as env, isolated_env(env):
             from io import StringIO
             from unittest.mock import patch
             buf = StringIO()
@@ -1757,7 +1794,9 @@ class SecurityHardeningTests(unittest.TestCase):
     def test_main_enforces_response_size_cap_before_writing(self) -> None:
         huge = cs.ok({"blob": "x" * (cs.MAX_RESPONSE_BYTES + 1000)})
         buf = io.StringIO()
-        with patch.object(cs, "dispatch", return_value=huge), patch("sys.stdout", buf):
+        # main() takes a lock and saves the hash cache under HOME: never the real one.
+        with TempHome() as env, isolated_env(env), \
+                patch.object(cs, "dispatch", return_value=huge), patch("sys.stdout", buf):
             cs.main(["snapshot"])
         out = buf.getvalue()
         self.assertLess(len(out.encode("utf-8")), cs.MAX_RESPONSE_BYTES)
@@ -2212,7 +2251,7 @@ class LargeRepoTests(unittest.TestCase):
             self.assertEqual(cm.exception.extra.get("limit"), "max_clone_mib")
 
     def test_failed_refresh_keeps_the_linked_view_and_suggests_a_limit_that_fits(self) -> None:
-        with TempHome() as env, patch.dict(os.environ, {"HOME": str(env.home), "XDG_DATA_HOME": str(env.data)}), \
+        with TempHome() as env, isolated_env(env), \
                 patch.object(cs, "MAX_REPO_DISK_BYTES", cs.MAX_REPO_DISK_BYTES), \
                 patch.object(cs, "MAX_SYNC_FILE_BYTES", cs.MAX_SYNC_FILE_BYTES), \
                 patch.object(cs, "MAX_SYNC_TOTAL_BYTES", cs.MAX_SYNC_TOTAL_BYTES):

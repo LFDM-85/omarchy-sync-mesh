@@ -122,7 +122,7 @@ On the new Omarchy machine:
 2. Click the icon, paste the **same** private repo URL, Connect.
    The plugin downloads a slim copy (current files only, not every old wallpaper version) and shows progress.
 3. This time the repo is **not** empty. Click **Choose items** (or press `c`): a catalogue of every plugin, theme, AI skill/agent, changed shortcut, terminal, Hyprland file and application list in the repo, each with its state (New, Update, Same, Changed here, Both changed).
-4. Tick what you want (or **Tick all to apply** on a category), then **Apply ticked to this machine** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Sync tab restores it.
+4. Tick what you want (or **Tick all** on a category), then **Apply to this machine** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Sync tab restores it.
 
 **Receive from repo** takes every safe item at once instead. On a machine that has never synced, it asks before changing anything.
 
@@ -138,7 +138,7 @@ Both machines should use the **same Sync Mesh version** (shown in the Sync tab).
 | --- | --- | --- |
 | Added a shortcut / plugin on this machine | Badge: local changes | **Send this machine** |
 | Published from the other machine | Badge: incoming updates | **Receive from repo** |
-| Want only one theme / plugin / skill | Choose items | Tick it, **Apply ticked** |
+| Want only one theme / plugin / skill | Choose items | Tick it, **Apply to this machine** |
 | Both machines edited the same item | Choose → Both changed | Tick it and Apply (repo wins) or Send (this machine wins) |
 
 ---

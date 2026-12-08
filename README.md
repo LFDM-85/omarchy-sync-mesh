@@ -37,7 +37,7 @@ ignore, Sync Mesh itself).
 theme (with its size and videos), each AI skill, agent and instruction file,
 each changed shortcut, each terminal, Hyprland file and application list, with
 its state (New, Update, Same, Changed here, Both changed). Tick what you want
-and press **Apply ticked to this machine**. Only the ticked items change; a
+and press **Apply to this machine**. Only the ticked items change; a
 timestamped backup is written first and **Undo last apply** puts everything
 back. Items that run code (plugins, hooks, scripts) are marked so you can
 decide whether to trust them.
@@ -45,8 +45,8 @@ decide whether to trust them.
 **Receive from repo** takes every safe item at once. On a machine that has
 never synced it asks first.
 
-The same catalogue works the other way: tick items and press **Send ticked to
-the repo** to publish only those.
+The same catalogue works the other way: tick items and press **Send to repo** to
+publish only those.
 
 Display layout is machine-specific by default. It is only applied when you
 pick it explicitly.

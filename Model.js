@@ -535,3 +535,51 @@ function catalogueCounts(entries) {
   }
   return { receive: toReceive, send: toSend }
 }
+
+// Nerd Font glyph for each catalogue category (the md- set the bar uses).
+function categoryIcon(category) {
+  switch (String(category || "")) {
+    case "plugins": return "󰐱"
+    case "themes": return "󰏘"
+    case "ai": return "󰚩"
+    case "shortcuts": return "󰌌"
+    case "hyprland": return "󰖯"
+    case "shell": return "󰍜"
+    case "terminals": return "󰆍"
+    case "packages": return "󰏖"
+    case "machine": return "󰍹"
+    default: return "󰈔"
+  }
+}
+
+// "a, b, c +2 more"
+function itemsLine(items, limit) {
+  var list = items || []
+  var n = limit || 4
+  var head = list.slice(0, n).join(", ")
+  return list.length > n ? head + " +" + (list.length - n) + " more" : head
+}
+
+// One caption under a category title: only the counts that matter.
+function categorySummary(cat, picked) {
+  var parts = []
+  if (Number(cat.to_apply || 0) > 0) parts.push(cat.to_apply + " to apply")
+  if (Number(cat.to_publish || 0) > 0) parts.push(cat.to_publish + " to send")
+  if (parts.length === 0) parts.push("all the same")
+  parts.unshift(cat.in_repo + " in repo")
+  if (Number(picked || 0) > 0) parts.push(picked + " ticked")
+  return parts.join(" · ")
+}
+
+// Colour role of a catalogue state: accent for what the repo brings,
+// foreground for what is only here, urgent for both sides, dim for the rest.
+function stateTone(state) {
+  switch (String(state || "")) {
+    case "new":
+    case "update": return "accent"
+    case "changed-here":
+    case "only-here": return "foreground"
+    case "conflict": return "urgent"
+    default: return "dim"
+  }
+}
