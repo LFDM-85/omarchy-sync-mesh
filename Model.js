@@ -518,6 +518,7 @@ function catalogueStateShort(state) {
     case "conflict": return "Both changed"
     case "removed-in-repo": return "Deleted in repo"
     case "removed-here": return "Deleted here"
+    case "not-picked": return "Not picked"
     default: return String(state || "")
   }
 }
@@ -563,8 +564,13 @@ function itemsLine(items, limit) {
 // One caption under a category title: only the counts that matter.
 function categorySummary(cat, picked) {
   var parts = []
-  if (Number(cat.to_apply || 0) > 0) parts.push(cat.to_apply + " to apply")
+  // Items left out on purpose earlier can still be ticked, but they are not
+  // news, so they are counted apart from what the repo brings.
+  var notPicked = Number(cat.not_picked || 0)
+  var toApply = Number(cat.to_apply || 0) - notPicked
+  if (toApply > 0) parts.push(toApply + " to apply")
   if (Number(cat.to_publish || 0) > 0) parts.push(cat.to_publish + " to send")
+  if (notPicked > 0) parts.push(notPicked + " not picked")
   if (parts.length === 0) parts.push("all the same")
   parts.unshift(cat.in_repo + " in repo")
   if (Number(picked || 0) > 0) parts.push(picked + " ticked")

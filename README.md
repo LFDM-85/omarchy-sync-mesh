@@ -84,6 +84,11 @@ S=~/.config/omarchy/plugins/lfdm85.omarchy-sync-mesh/scripts/config_sync.py
 python3 $S catalogue --text                 # what is in the repo, with item ids
 python3 $S apply --explicit --item theme:tokyo-night --item plugin:alice.weather
 python3 $S resync --side local              # Send this machine (with report)
+python3 $S publish --explicit --files hypr/looknfeel.lua --dry-run
+                                            # preview only: --dry-run never copies,
+                                            # commits, pushes or records anything
+python3 $S status                           # sync_state plus sync_reason, one
+                                            # sentence on why it says that
 python3 $S undo                             # undo the last apply
 python3 $S settings                         # show limits; --set key=MiB to change
 ```

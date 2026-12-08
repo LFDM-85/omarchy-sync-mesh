@@ -2702,6 +2702,7 @@ ENTRY_STATE_LABELS = {
     "conflict": "Changed on both sides",
     "removed-in-repo": "Deleted in the repo",
     "removed-here": "Deleted on this machine",
+    "not-picked": "In the repo, not picked for this machine",
 }
 
 
@@ -2728,6 +2729,8 @@ def _entry_state(rows: list[dict[str, Any]]) -> str:
     if not in_repo:
         return "only-here"
     if not here:
+        if all(r.get("not_picked") for r in changed):
+            return "not-picked"
         return "new"
     if rolled in {"local", "added-local"}:
         return "changed-here"
@@ -2880,6 +2883,7 @@ def build_catalogue(
                 "count": len(mine),
                 "in_repo": sum(1 for e in mine if e["in_repo"]),
                 "to_apply": sum(1 for e in mine if e["can_apply"]),
+                "not_picked": sum(1 for e in mine if e["state"] == "not-picked"),
                 "to_publish": sum(1 for e in mine if e["can_publish"]),
             }
         )
@@ -3232,16 +3236,24 @@ def annotate_diff(
         "machine": 0,
         "changed": 0,
         "hidden": 0,
+        "not-picked": 0,
     }
     if skipped is None:
         skipped = []
+    known_at_baseline = baseline_paths(repo, state) if stored else None
     for item in collect_inventory(ctx, repo, skipped=skipped):
         status = classify_file(item, stored.get(item["path"]))
         item["status"] = status
         item["hidden"] = is_hidden_item("f", item["path"], hidden_keys)
+        # Already in the repo the last time this machine synced, yet never
+        # brought here: the person left it out, so it is not news.
+        item["not_picked"] = bool(
+            status == "added-repo" and known_at_baseline is not None and item["path"] in known_at_baseline
+        )
         plugin_id = plugin_id_from_path(item["path"])
         item["default_apply"] = (
             default_apply_status(status)
+            and not item["not_picked"]
             and item["portable"]
             and item["repo_exists"]
             and not item.get("git_managed")
@@ -3270,13 +3282,15 @@ def annotate_diff(
             item["changes"] = changes
             if sem_summary:
                 item["summary"] = sem_summary
-            if not item["hidden"]:
+            if not item["hidden"] and not item["not_picked"]:
                 counts["changed"] += 1
         else:
             item["preview"] = ""
             item["semantic_summary"] = ""
             item["changes"] = []
-        if not item["hidden"]:
+        if item["not_picked"] and not item["hidden"]:
+            counts["not-picked"] = counts.get("not-picked", 0) + 1
+        elif not item["hidden"]:
             counts[status] = counts.get(status, 0) + 1
         elif status not in {"identical", "machine"}:
             counts["hidden"] = counts.get("hidden", 0) + 1
@@ -3354,16 +3368,20 @@ def build_report(
     diff: dict[str, Any],
     left_out: list[dict[str, Any]],
     shortcut_keys: list[str] | None = None,
+    preview: bool = False,
 ) -> dict[str, Any]:
     """What an apply or publish moved, grouped the way the catalogue is, and
-    what it left out with the reason, for the panel's result card and the CLI."""
+    what it left out with the reason, for the panel's result card and the CLI.
+    A preview (dry run) measures the side the files would come from."""
     by_path = {f["path"]: f for f in diff.get("files") or []}
     groups: dict[str, dict[str, Any]] = {}
     total_bytes = 0
     for rel in done_paths:
         entry_id, category, name = catalogue_key(rel)
         f = by_path.get(rel) or {}
-        size = _file_size(f.get("repo_path" if direction == "publish" else "local_path") or "")
+        dest_key = "repo_path" if direction == "publish" else "local_path"
+        source_key = "local_path" if direction == "publish" else "repo_path"
+        size = _file_size(f.get(source_key if preview else dest_key) or "")
         total_bytes += size
         g = groups.setdefault(
             category, {"category": category, "title": CATEGORY_TITLES.get(category, category), "files": 0, "bytes": 0, "items": []}
@@ -3449,6 +3467,109 @@ def drop_bindings_file_without_shortcut_diffs(
         return
 
 
+def baseline_paths(repo: Path, state: dict[str, Any]) -> set[str] | None:
+    """Paths the repo held when this machine last synced with it: at the
+    commit it last applied or sent, or, for state written before that was
+    recorded, the commit in place when it last published. None when no such
+    commit can be found, so every repo-only item then counts as new."""
+    commits: list[str] = []
+    for key in ("baseline_commit", "last_applied_commit"):
+        c = str(state.get(key) or "").strip()
+        if c and c not in commits:
+            commits.append(c)
+    if state.get("last_publish_at"):
+        c = git_out(repo, "rev-list", "-1", "--before=" + str(state["last_publish_at"]), "HEAD")
+        if c and c not in commits:
+            commits.append(c)
+    found: set[str] | None = None
+    for c in commits:
+        listing = git_out(repo, "ls-tree", "-r", "--name-only", "--full-tree", c, timeout=30)
+        if listing:
+            found = (found or set()) | set(listing.splitlines())
+    return found
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def sync_reason(
+    sync_state: str,
+    git_fields: dict[str, Any],
+    diff: dict[str, Any],
+    state: dict[str, Any],
+) -> str:
+    """One plain sentence on why the status says what it says, so the label
+    never contradicts ahead/behind without an explanation."""
+    counts = diff.get("counts") or {}
+    head = str(git_fields.get("head") or "")
+    ahead = int(git_fields.get("ahead") or 0)
+    behind = int(git_fields.get("behind") or 0)
+    last_applied = str(state.get("last_applied_commit") or "")[:7]
+    visible = [f for f in diff.get("files") or [] if not f.get("hidden")]
+
+    def names(statuses: set[str]) -> str:
+        paths = [f["path"] for f in visible if f.get("status") in statuses and not f.get("not_picked")]
+        shown = ", ".join(paths[:3])
+        return shown + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
+
+    not_picked = int(counts.get("not-picked") or 0)
+    them = "it" if not_picked == 1 else "them"
+    left_note = (
+        f" {_plural(not_picked, 'file')} in the repo {'is' if not_picked == 1 else 'are'} not on this machine "
+        f"because you did not pick {them}; tick {them} in Choose to bring {them} here."
+        if not_picked
+        else ""
+    )
+    newer = int(counts.get("repo") or 0)
+    new = int(counts.get("added-repo") or 0)
+    local_n = int(counts.get("local") or 0) + int(counts.get("added-local") or 0)
+    if sync_state == "in-sync":
+        return f"This machine matches the repo at {head}." + left_note if head else "This machine matches the repo." + left_note
+    if sync_state == "conflicts":
+        return f"Git could not merge {_plural(len(git_fields.get('conflicts') or []), 'file')}. Pick a side for each in Choose."
+    if sync_state == "remote-ahead":
+        if behind:
+            return f"Origin has {_plural(behind, 'commit')} this clone has not merged yet. Refresh to take them."
+        bits = []
+        if newer:
+            bits.append(f"{_plural(newer, 'file')} changed in the repo since this machine last synced")
+        if new:
+            bits.append(f"{_plural(new, 'file')} {'is' if new == 1 else 'are'} new in the repo")
+        since = f" (last applied here: {last_applied})" if last_applied and last_applied != head else ""
+        return (
+            f"The clone is at {head}, the same commit as origin, but "
+            + " and ".join(bits or ["the repo has files this machine has not taken"])
+            + since
+            + f": {names({'repo', 'added-repo'})}. Apply them from Choose."
+            + left_note
+        )
+    if sync_state == "local-ahead":
+        if ahead:
+            return f"The clone has {_plural(ahead, 'commit')} not pushed to origin yet. Send to push them."
+        if local_n:
+            return (
+                f"{_plural(local_n, 'file')} changed on this machine since it last synced: "
+                f"{names({'local', 'added-local'})}. Send them from Choose."
+            )
+        if git_fields.get("dirty"):
+            return "The clone has uncommitted changes. Send to commit and push them."
+    if sync_state == "diverged":
+        return (
+            "This machine and the repo both changed since the last sync: "
+            f"{names({'both', 'local', 'added-local', 'repo', 'added-repo'})}. Decide item by item in Choose."
+        )
+    if sync_state == "ready":
+        differs = int(counts.get("differs") or 0)
+        if not state.get("file_hashes"):
+            return "Nothing has been synced on this machine yet. Choose what to apply or send."
+        return (
+            f"{_plural(differs, 'file')} differ{'s' if differs == 1 else ''} from the repo with no record of an earlier "
+            f"sync: {names({'differs'})}. Pick a side for each in Choose." + left_note
+        )
+    return ""
+
+
 def rollup_sync_state(git_fields: dict[str, Any], counts: dict[str, int], has_baseline: bool) -> str:
     if git_fields.get("conflicts"):
         return "conflicts"
@@ -3509,6 +3630,7 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         sync_state = "empty"
     elif not validation["valid"]:
         sync_state = "invalid"
+    reason = sync_reason(sync_state, git_fields, diff, state)
     status = {
         "configured": True,
         "sync_state": sync_state,
@@ -3529,6 +3651,9 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         "repo_changes": diff["counts"].get("repo", 0) + diff["counts"].get("added-repo", 0),
         "both_changed": diff["counts"].get("both", 0),
         "unknown_differs": diff["counts"].get("differs", 0),
+        "not_picked": diff["counts"].get("not-picked", 0),
+        "sync_reason": reason,
+        "baseline_commit": (state.get("baseline_commit") or "")[:7],
         "shortcut_changes": len([s for s in (diff.get("shortcuts") or []) if not s.get("hidden")]),
         "plugin_changes": len([p for p in (diff.get("plugins") or []) if not p.get("hidden")]),
         "hidden": state.get("hidden") or [],
@@ -4096,15 +4221,14 @@ def reload_desktop() -> dict[str, str]:
 def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     repo = configured_repo(ctx, state)
-    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    dry_run = bool(getattr(args, "dry_run", False))
+    git_fields = refresh_clone(ctx, repo, dry_run)
     if git_fields["conflicts"]:
         raise SyncError(
             "The git clone has merge conflicts. Resolve them before applying.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The clone has uncommitted changes, so origin could not be merged in. Open the clone and clean it up, then Apply.",
@@ -4146,6 +4270,9 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     chosen = selected_items(diff["files"], wanted, bool(args.include_machine), "apply")
     if shortcut_keys:
         chosen = [i for i in chosen if i["path"] != "hypr/bindings.lua"]
+    if dry_run:
+        # A preview: no backup, no file written, no state recorded, no reload.
+        return dry_run_preview("apply", chosen, shortcut_keys, diff, [], git_fields)
     if not chosen and not shortcut_keys:
         snap = build_snapshot(ctx, fetch=False)
         snap["applied"] = []
@@ -4238,6 +4365,7 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state["file_hashes"] = hashes
     state["last_apply_at"] = now_iso()
     state["last_applied_commit"] = git_fields.get("head_full") or git_out(repo, "rev-parse", "HEAD")
+    state["baseline_commit"] = state["last_applied_commit"]
     created = []
     for c in created_before:
         h = sha256_file(Path(c["local_path"]), within=ctx.home)
@@ -4261,7 +4389,7 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state["last_apply_backup"] = str(backup_dir)
     save_state(ctx, state)
     notes = {}
-    if not args.dry_run:
+    if not args.dry_run and not getattr(args, "no_reload", False):
         notes = reload_desktop()
         if THEME_REL in applied:
             slug = read_theme_slug(ctx.theme_name_path, within=ctx.home)
@@ -4300,19 +4428,80 @@ def ensure_git_identity(repo: Path) -> None:
         run_git(repo, ["config", "user.email", f"{user}@{host}"], check=True)
 
 
+def refresh_clone(ctx: Context, repo: Path, dry_run: bool) -> dict[str, Any]:
+    """Fetch origin and merge what git can settle on its own, or, for a dry
+    run, only read the clone as it is: no fetch, no merge, no garbage cleanup,
+    and no optional index refresh, so a preview never changes the clone."""
+    if dry_run:
+        os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+        return git_status_fields(repo, None)
+    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
+    git_fields = git_status_fields(repo, fetch_error)
+    return integrate_remote(repo, git_fields)
+
+
+def dry_run_preview(
+    direction: str,
+    chosen: list[dict[str, Any]],
+    shortcut_keys: list[str],
+    diff: dict[str, Any],
+    left_out: list[dict[str, Any]],
+    git_fields: dict[str, Any],
+) -> dict[str, Any]:
+    """What a publish or apply would do, with nothing written anywhere."""
+    paths = [i["path"] for i in chosen if not (shortcut_keys and i["path"] == "hypr/bindings.lua")]
+    removals = [i["path"] for i in chosen if i.get("removal")]
+    report = build_report(direction, paths, diff, left_out, shortcut_keys, preview=True)
+    report["dry_run"] = True
+    n = report["files"]
+    verb, where = ("send", "to the repo") if direction == "publish" else ("apply", "to this machine")
+    message = (
+        f"Dry run, nothing was changed. A real run would {verb} {n} file{'s' if n != 1 else ''} "
+        f"({human_bytes(report['bytes'])}) {where}"
+        + (f", removing {len(removals)}" if removals else "")
+        + "."
+    )
+    if not n and not removals:
+        message = f"Dry run, nothing was changed. There is nothing to {verb}."
+    if left_out:
+        message += f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} would be left out (see the report)."
+    if git_fields.get("behind"):
+        message += (
+            f" The clone is {git_fields['behind']} commit{'s' if git_fields['behind'] != 1 else ''} behind origin; "
+            "a real run fetches and merges first, which can change this list."
+        )
+    key = "published" if direction == "publish" else "applied"
+    return ok(
+        {
+            "dry_run": True,
+            "committed": False,
+            "pushed": False,
+            key: [],
+            "would_" + ("publish" if direction == "publish" else "apply"): paths
+            + (["hypr/bindings.lua"] if shortcut_keys else []),
+            "removed": [],
+            "report": report,
+            "message": message,
+            "ahead": git_fields.get("ahead", 0),
+            "behind": git_fields.get("behind", 0),
+            "head": git_fields.get("head", ""),
+        }
+    )
+
+
 def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     repo = configured_repo(ctx, state)
-    capture_package_profile(ctx)
-    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        capture_package_profile(ctx)
+    git_fields = refresh_clone(ctx, repo, dry_run)
     if git_fields["conflicts"]:
         raise SyncError(
             "The git clone has merge conflicts. Resolve them before publishing.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The clone has uncommitted changes, so origin could not be merged in. Open the clone and clean it up, then Publish.",
@@ -4356,6 +4545,10 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     chosen = selected_items(diff["files"], wanted, bool(args.include_machine), "publish")
     if shortcut_keys:
         chosen = [i for i in chosen if i["path"] != "hypr/bindings.lua"]
+    if dry_run:
+        # A preview: nothing is copied, committed, pushed or recorded.
+        left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine))
+        return dry_run_preview("publish", chosen, shortcut_keys, diff, left_out, git_fields)
     if not chosen and not shortcut_keys:
         if args.push and git_fields["ahead"] and not git_fields["behind"]:
             result = run_git(repo, ["push", "--progress", "-u", "origin", "HEAD"], timeout=PUSH_TIMEOUT, network=True)
@@ -4449,6 +4642,9 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         hashes.pop(rel, None)
     state["file_hashes"] = hashes
     state["last_publish_at"] = now_iso()
+    # This machine and the repo agreed at this commit: the reference for
+    # telling items it never picked from items added to the repo since.
+    state["baseline_commit"] = git_out(repo, "rev-parse", "HEAD") or state.get("baseline_commit", "")
     save_state(ctx, state)
     snap = build_snapshot(ctx, fetch=False)
     snap["published"] = published
@@ -4489,12 +4685,11 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         side = "repo"
 
     repo = configured_repo(ctx)
-    if side == "local":
+    dry_run = bool(getattr(args, "dry_run", False))
+    if side == "local" and not dry_run:
         capture_package_profile(ctx)
-    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
-    if git_fields["behind"] and side == "repo":
+    git_fields = refresh_clone(ctx, repo, dry_run)
+    if git_fields["behind"] and side == "repo" and not dry_run:
         ensure_git_identity(repo)
         merge = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + (git_fields["branch"] or "main")], timeout=MERGE_TIMEOUT, disk_root=repo, network=True)
         if merge.returncode != 0:
@@ -4548,6 +4743,11 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         url=None,
     )
 
+    if dry_run:
+        preview = (cmd_apply if side == "repo" else cmd_publish)(ctx, nested)
+        preview["resync"] = side
+        return preview
+
     if side == "repo":
         if not files and not shortcuts and not plugins and not theme:
             snap = build_snapshot(ctx, fetch=False)
@@ -4591,6 +4791,8 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         # A machine that never synced has no baseline: "receive everything"
         # would overwrite its own configs wholesale. Send the owner to the
         # catalogue to pick items instead of doing it behind a right-click.
+        if getattr(args, "dry_run", False):
+            return ok({"dry_run": True, "needs_choice": True, "message": "Dry run, nothing was changed. First sync on this machine: open Choose to pick what to apply."})
         snap = build_snapshot(ctx, fetch=True)
         snap["needs_choice"] = True
         snap["message"] = (
@@ -4598,18 +4800,22 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             "or press Receive from repo and confirm to take every safe item."
         )
         return snap
-    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
-    remote_source = str(state.get("repo_url") or "")
-    if fetch_error and not Path(remote_source).expanduser().exists():
-        raise SyncError("Could not refresh the source repository: " + fetch_error)
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run:
+        git_fields = refresh_clone(ctx, repo, True)
+    else:
+        fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
+        remote_source = str(state.get("repo_url") or "")
+        if fetch_error and not Path(remote_source).expanduser().exists():
+            raise SyncError("Could not refresh the source repository: " + fetch_error)
+        git_fields = git_status_fields(repo, fetch_error)
+        git_fields = integrate_remote(repo, git_fields)
     if git_fields["conflicts"]:
         raise SyncError(
             "The sync clone has git conflicts. Choose a side for each conflict before refreshing.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The local clone cannot safely merge the remote updates. Review the changes before refreshing.",
@@ -4629,6 +4835,15 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         if not item.get("hidden") and item.get("status") in decision_statuses:
             review_rows.append(str(item.get("id") or item.get("path") or "bundle"))
 
+    if review_rows and dry_run:
+        return ok(
+            {
+                "dry_run": True,
+                "needs_review": True,
+                "review_rows": review_rows,
+                "message": "Dry run, nothing was changed. Local edits were detected; a real sync would ask you to review them.",
+            }
+        )
     if review_rows:
         snap = build_snapshot(ctx, fetch=False)
         snap["needs_review"] = True
@@ -4654,6 +4869,8 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         url=None,
     )
     result = cmd_resync(ctx, nested)
+    if dry_run:
+        return result
     result["auto_applied"] = True
     result["message"] = "Refresh complete. " + str(result.get("message") or "")
     return result
@@ -5026,6 +5243,26 @@ def cmd_undo(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         )
     if manifest.get("undone"):
         raise SyncError("The last apply was already undone.")
+    if getattr(args, "dry_run", False):
+        would_restore = [str(e.get("path")) for e in manifest.get("restore") or [] if e.get("backup")]
+        would_remove = [
+            str(e.get("path"))
+            for e in manifest.get("created") or []
+            if Path(str(e.get("local_path") or "")).is_file()
+        ]
+        return ok(
+            {
+                "dry_run": True,
+                "would_restore": would_restore,
+                "would_remove": would_remove,
+                "backup_dir": str(backup_dir),
+                "message": (
+                    f"Dry run, nothing was changed. Undo would put back {_plural(len(would_restore), 'file')}"
+                    + (f" and remove {_plural(len(would_remove), 'new file')} (unless edited since)" if would_remove else "")
+                    + "."
+                ),
+            }
+        )
     restored: list[str] = []
     deleted: list[str] = []
     kept: list[dict[str, str]] = []
@@ -5079,7 +5316,7 @@ def cmd_undo(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     manifest["undone_at"] = now_iso()
     write_json(backup_dir / "manifest.json", manifest, within=ctx.home)
     notes: dict[str, str] = {}
-    if not args.dry_run:
+    if not args.dry_run and not getattr(args, "no_reload", False):
         notes = reload_desktop()
         prev_theme = str(manifest.get("previous_theme") or "")
         if prev_theme and THEME_REL in (manifest.get("applied") or []):

@@ -79,6 +79,7 @@ Panel {
     if (syncState === "conflicts") return "Merge conflicts · " + repo
     if (syncState === "empty") return "Empty repo · " + repo
     if (alarming) return "Changed on both sides · " + repo
+    if (syncState === "in-sync") return "In sync · " + repo
     var parts = []
     if (catCounts.receive > 0) parts.push(catCounts.receive + " to receive")
     if (catCounts.send > 0) parts.push(catCounts.send + " to send")
@@ -98,6 +99,11 @@ Panel {
     if (syncState === "conflicts") return "Git could not merge. Pick a side for each file in Choose."
     if (syncState === "empty") return "The repo is empty. Send this machine to seed it."
     if (firstSync) return "New machine: choose what to apply. Nothing changes until you confirm."
+    // The backend says in one sentence why the state is what it is (for
+    // example items left out on purpose, or files newer in the repo while
+    // the commits match), so the label never contradicts ahead/behind.
+    var why = String((status && status.sync_reason) || "")
+    if (why && syncState === reportedSyncState) return why
     if (alarming) return "This machine and the repo both changed. Decide item by item in Choose."
     if (catCounts.receive + catCounts.send > 0) return "Choose items to pick, or take or send everything at once."
     return "This machine matches the repo."
