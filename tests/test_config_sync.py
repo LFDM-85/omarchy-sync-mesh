@@ -552,7 +552,12 @@ class InspectAndSyncTests(unittest.TestCase):
             repo = make_config_repo(env.home / "cfg")
             cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
 
-            result = cs.cmd_sync(env.ctx, argparse_ns())
+            first = cs.cmd_sync(env.ctx, argparse_ns())
+            # A machine that never synced is sent to the catalogue, not overwritten.
+            self.assertTrue(first.get("needs_choice"), first)
+            self.assertFalse((env.ctx.config_hypr / "bindings.lua").exists())
+
+            result = cs.cmd_sync(env.ctx, argparse_ns(yes=True))
 
             self.assertTrue(result["ok"], result)
             self.assertTrue(result.get("auto_applied"))
@@ -864,6 +869,11 @@ def argparse_ns(**kwargs):
         all = False
         dry_run = True
         args = []
+        item = None
+        yes = False
+        set = None
+        reset = False
+        text = False
 
     n = N()
     for k, v in kwargs.items():
@@ -2041,6 +2051,327 @@ class RemovalSyncTests(unittest.TestCase):
             root.mkdir()
             item = {"path": "nope.txt", "local_path": str(root / "nope.txt"), "repo_path": ""}
             self.assertFalse(cs.remove_mapped_file(item, "apply", root))
+
+
+def add_catalogue_content(repo: Path) -> None:
+    """Two themes (one with a big-ish video), an AI skill and a plugin."""
+    for slug in ("tokyo-night", "nordic-dawn"):
+        write(repo / "omarchy" / "themes" / slug / "colors.toml", f'accent = "{slug}"\n')
+        (repo / "omarchy" / "themes" / slug / "backgrounds").mkdir(parents=True, exist_ok=True)
+        (repo / "omarchy" / "themes" / slug / "backgrounds" / "loop.mp4").write_bytes(os.urandom(64 * 1024))
+    write(repo / "omarchy" / "theme.name", "tokyo-night\n")
+    write(repo / "ai" / "claude" / "skills" / "deploy-check" / "SKILL.md", "# Deploy check\n")
+    write(repo / "ai" / "claude" / "CLAUDE.md", "# Rules\n")
+    commit_all(repo, "themes and skills")
+
+
+class CatalogueTests(unittest.TestCase):
+    def test_catalogue_lists_each_plugin_theme_and_skill(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+            entries = {e["id"]: e for e in snap["diff"]["catalogue"]["entries"]}
+            for wanted in (
+                "theme:tokyo-night",
+                "theme:nordic-dawn",
+                "active-theme",
+                "plugin:demo.widget",
+                "ai:claude/skills/deploy-check",
+                "ai:claude/instructions",
+                "file:terminals/kitty.conf",
+                "hooks:post-update",
+                "bin:useful-tool",
+            ):
+                self.assertIn(wanted, entries)
+            self.assertEqual(entries["theme:tokyo-night"]["state"], "new")
+            self.assertTrue(entries["plugin:demo.widget"]["runs_code"])
+            self.assertFalse(entries["theme:tokyo-night"]["runs_code"])
+            self.assertEqual(entries["plugin:demo.widget"]["name"], "Demo Widget")
+            cats = [c["id"] for c in snap["diff"]["catalogue"]["categories"]]
+            self.assertEqual(cats[:3], ["plugins", "themes", "ai"])
+
+    def test_apply_item_changes_only_what_was_picked(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            write(env.ctx.config_hypr / "bindings.lua", 'o.bind("SUPER + X", "Mine", "true")\n')
+            before_bindings = (env.ctx.config_hypr / "bindings.lua").read_text(encoding="utf-8")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+
+            result = cs.cmd_apply(
+                env.ctx,
+                argparse_ns(explicit=True, item=["theme:nordic-dawn", "ai:claude/skills/deploy-check"]),
+            )
+
+            self.assertTrue(result["ok"], result)
+            themes = env.ctx.user_themes
+            self.assertTrue((themes / "nordic-dawn" / "backgrounds" / "loop.mp4").is_file())
+            self.assertFalse((themes / "tokyo-night").exists(), "an unpicked theme must not be installed")
+            self.assertTrue((env.home / ".claude" / "skills" / "deploy-check" / "SKILL.md").is_file())
+            self.assertFalse((env.home / ".claude" / "CLAUDE.md").exists())
+            self.assertFalse((env.ctx.config_plugins / "demo.widget").exists())
+            self.assertFalse((env.ctx.home / ".local" / "bin" / "useful-tool").exists())
+            self.assertEqual((env.ctx.config_hypr / "bindings.lua").read_text(encoding="utf-8"), before_bindings)
+            self.assertFalse(env.ctx.theme_name_path.exists(), "the active theme was not picked")
+            moved = {g["category"]: g for g in result["report"]["moved"]}
+            self.assertEqual(set(moved), {"themes", "ai"})
+
+    def test_active_theme_brings_only_its_own_theme(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            result = cs.cmd_apply(env.ctx, argparse_ns(explicit=True, item=["active-theme"]))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(env.ctx.theme_name_path.read_text(encoding="utf-8").strip(), "tokyo-night")
+            self.assertTrue((env.ctx.user_themes / "tokyo-night" / "colors.toml").is_file())
+            self.assertFalse((env.ctx.user_themes / "nordic-dawn").exists())
+
+    def test_unknown_item_is_an_error_and_changes_nothing(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            with self.assertRaises(cs.SyncError) as cm:
+                cs.cmd_apply(env.ctx, argparse_ns(explicit=True, item=["theme:does-not-exist"]))
+            self.assertIn("catalogue", str(cm.exception))
+            self.assertFalse((env.ctx.config_hypr / "bindings.lua").exists())
+
+    def test_publish_item_sends_only_that_theme_and_reports_left_out(self) -> None:
+        with TempHome() as env:
+            remote = env.home / "remote.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+            for slug in ("alpha", "beta"):
+                write(env.ctx.user_themes / slug / "colors.toml", f'accent = "{slug}"\n')
+            (env.ctx.user_themes / "alpha" / "huge.mp4").write_bytes(b"x" * 4096)
+            os.symlink("/etc/hostname", env.ctx.user_themes / "alpha" / "link.png")
+            write(env.ctx.config_hypr / "monitors.lua", "hl.monitor({})\n")
+            write(env.ctx.config_hypr / "looknfeel.lua", "rounding = 4\n")
+            with patch.object(cs, "MAX_SYNC_FILE_BYTES", 1024), patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(remote)]))
+                one = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, push=True, item=["theme:alpha"]))
+                self.assertTrue(one["ok"], one)
+                clone = env.ctx.default_clone
+                self.assertTrue((clone / "omarchy" / "themes" / "alpha" / "colors.toml").is_file())
+                self.assertFalse((clone / "omarchy" / "themes" / "beta").exists())
+                self.assertFalse((clone / "hypr" / "looknfeel.lua").exists())
+                everything = cs.cmd_resync(env.ctx, argparse_ns(side="local", dry_run=True))
+            self.assertTrue(everything["ok"], everything)
+            reasons = {x["path"]: x["reason"] for x in everything["report"]["left_out"]}
+            self.assertIn("per-file limit", reasons["omarchy/themes/alpha/huge.mp4"])
+            self.assertIn("symbolic link", reasons["omarchy/themes/alpha/link.png"])
+            self.assertIn("machine-specific", reasons["hypr/monitors.lua"])
+            self.assertFalse((env.ctx.default_clone / "omarchy" / "themes" / "alpha" / "huge.mp4").exists())
+            self.assertTrue((env.ctx.default_clone / "omarchy" / "themes" / "beta" / "colors.toml").is_file())
+            sent = {g["category"] for g in everything["report"]["moved"]}
+            self.assertIn("themes", sent)
+            self.assertIn("hyprland", sent)
+
+
+class LargeRepoTests(unittest.TestCase):
+    def test_git_history_does_not_count_against_reading_the_repo(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            # 3 MiB of history that is no longer checked out.
+            (repo / "old.bin").write_bytes(os.urandom(3 * 1024 * 1024))
+            commit_all(repo, "big")
+            (repo / "old.bin").unlink()
+            commit_all(repo, "drop big")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            with patch.object(cs, "MAX_REPO_DISK_BYTES", 2 * 1024 * 1024):
+                self.assertGreater(cs._tree_disk_usage(repo), 2 * 1024 * 1024)
+                snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+                self.assertTrue(snap["ok"], snap)
+                (repo / "now.bin").write_bytes(os.urandom(3 * 1024 * 1024))
+                with self.assertRaises(cs.SyncError) as cm:
+                    cs.cmd_snapshot(env.ctx, argparse_ns())
+            self.assertIn("settings --set max_clone_mib=", str(cm.exception))
+            self.assertEqual(cm.exception.extra.get("limit"), "max_clone_mib")
+
+    def test_failed_refresh_keeps_the_linked_view_and_suggests_a_limit_that_fits(self) -> None:
+        with TempHome() as env, patch.dict(os.environ, {"HOME": str(env.home), "XDG_DATA_HOME": str(env.data)}), \
+                patch.object(cs, "MAX_REPO_DISK_BYTES", cs.MAX_REPO_DISK_BYTES), \
+                patch.object(cs, "MAX_SYNC_FILE_BYTES", cs.MAX_SYNC_FILE_BYTES), \
+                patch.object(cs, "MAX_SYNC_TOTAL_BYTES", cs.MAX_SYNC_TOTAL_BYTES):
+            repo = make_config_repo(env.home / "cfg")
+            (repo / "omarchy" / "themes" / "big" / "backgrounds").mkdir(parents=True)
+            (repo / "omarchy" / "themes" / "big" / "backgrounds" / "1.mp4").write_bytes(os.urandom(3 * 1024 * 1024))
+            commit_all(repo, "big theme")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            cs.cmd_settings(env.ctx, argparse_ns(set=["max_clone_mib=1"]))
+            from io import StringIO
+            buf = StringIO()
+            with patch("sys.stdout", buf):
+                cs.main(["snapshot"])
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["limit"], "max_clone_mib")
+            # The suggested limit must actually fit the repo (3 MiB here).
+            self.assertGreaterEqual(payload["suggested_mib"], 4)
+            self.assertIn("3 MiB on disk", payload["error"])
+            # The panel must stay on the linked view, not the first-time setup screen.
+            self.assertTrue(payload["status"]["configured"])
+            self.assertEqual(payload["status"]["sync_state"], "error")
+            self.assertEqual(payload["status"]["storage"]["limits"]["max_clone_mib"], 1)
+
+    def test_clone_is_partial_and_fetch_cleans_interrupted_downloads(self) -> None:
+        with TempHome() as env:
+            src = make_config_repo(env.home / "cfg")
+            remote = env.home / "remote.git"
+            subprocess.run(["git", "clone", "-q", "--bare", str(src), str(remote)], check=True)
+            git(remote, "config", "uploadpack.allowFilter", "true")
+            cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(remote)]))
+            clone = env.ctx.default_clone
+            self.assertEqual(git(clone, "config", "--get", "remote.origin.promisor").stdout.strip(), "true")
+            junk = clone / ".git" / "objects" / "pack" / "tmp_pack_abc123"
+            junk.write_bytes(b"x" * 300_000)
+            lock = clone / ".git" / "index.lock"
+            lock.write_text("")
+            old = time.time() - 3600
+            os.utime(junk, (old, old))
+            os.utime(lock, (old, old))
+            snap = cs.build_snapshot(env.ctx, fetch=True)
+            self.assertTrue(snap["ok"], snap)
+            self.assertFalse(junk.exists())
+            self.assertFalse(lock.exists())
+            self.assertGreater(snap["status"]["storage"]["cleaned_bytes"], 0)
+
+    def test_fresh_garbage_is_left_for_a_running_git(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            junk = repo / ".git" / "objects" / "pack" / "tmp_pack_new"
+            junk.parent.mkdir(parents=True, exist_ok=True)
+            junk.write_bytes(b"x")
+            self.assertEqual(cs.clean_git_garbage(repo), 0)
+            self.assertTrue(junk.exists())
+
+    def test_progressing_command_survives_a_short_stall_window(self) -> None:
+        script = "import sys,time\nfor i in range(8):\n    sys.stderr.write('Receiving objects: %d%%\\r' % (i*10)); sys.stderr.flush(); time.sleep(0.25)\n"
+        result = cs.run_bounded([sys.executable, "-c", script], timeout=30, stall_timeout=1.0)
+        self.assertEqual(result.returncode, 0)
+
+    def test_silent_command_is_stopped_as_stalled(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(cs.GitStalled):
+            cs.run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=60, stall_timeout=1.0)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_stalled_git_gives_a_retry_message(self) -> None:
+        with patch.object(cs, "run_bounded", side_effect=cs.GitStalled(["git"], 90)):
+            with self.assertRaises(cs.SyncError) as cm:
+                cs.run_git(Path("/nonexistent"), ["fetch", "origin"], network=True)
+        self.assertIn("Retry", str(cm.exception))
+        self.assertTrue(cm.exception.extra.get("retryable"))
+
+    def test_git_progress_is_described_for_people(self) -> None:
+        line = cs.describe_git_progress("Downloading", "Receiving objects:  45% (450/1000), 12.00 MiB | 3.00 MiB/s\r")
+        self.assertEqual(line, "Downloading: downloading 45% · 12.00 MB at 3.00 MB/s")
+
+    def test_progress_noise_is_removed_from_errors(self) -> None:
+        result = subprocess.CompletedProcess(
+            ["git"], 128, "", "remote: Counting objects: 5% (1/20)\rReceiving objects: 10%\nfatal: unable to access 'x': Could not resolve host: github.com\n"
+        )
+        msg = cs.git_error_message(["fetch"], result)
+        self.assertTrue(msg.startswith("fatal: unable to access"), msg)
+
+
+class SettingsUndoLockTests(unittest.TestCase):
+    def test_settings_validate_and_persist(self) -> None:
+        with TempHome() as env:
+            out = cs.cmd_settings(env.ctx, argparse_ns(set=["max_clone_mib=12000"]))
+            self.assertEqual(out["settings"]["max_clone_mib"], 12000)
+            self.assertEqual(cs.load_limits(env.ctx)["max_clone_mib"], 12000)
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_settings(env.ctx, argparse_ns(set=["max_file_mib=200"]))
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_settings(env.ctx, argparse_ns(set=["bogus=1"]))
+            cs.apply_limits(dict(cs.DEFAULT_LIMITS))
+
+    def test_undo_puts_back_overwritten_and_removes_created_files(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            write(env.ctx.config_hypr / "looknfeel.lua", "mine = true\n")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            applied = cs.cmd_apply(
+                env.ctx, argparse_ns(explicit=True, item=["file:hypr/looknfeel.lua", "theme:nordic-dawn"])
+            )
+            self.assertTrue(applied["ok"], applied)
+            self.assertIn("rounding = 8", (env.ctx.config_hypr / "looknfeel.lua").read_text(encoding="utf-8"))
+            self.assertTrue(applied["status"]["undo_available"])
+
+            undone = cs.cmd_undo(env.ctx, argparse_ns())
+
+            self.assertTrue(undone["ok"], undone)
+            self.assertEqual((env.ctx.config_hypr / "looknfeel.lua").read_text(encoding="utf-8"), "mine = true\n")
+            self.assertFalse((env.ctx.user_themes / "nordic-dawn" / "colors.toml").exists())
+            self.assertFalse(undone["status"]["undo_available"])
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_undo(env.ctx, argparse_ns())
+
+    def test_undo_keeps_a_created_file_edited_after_apply(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            cs.cmd_apply(env.ctx, argparse_ns(explicit=True, item=["theme:nordic-dawn"]))
+            target = env.ctx.user_themes / "nordic-dawn" / "colors.toml"
+            write(target, "edited by me\n")
+            undone = cs.cmd_undo(env.ctx, argparse_ns())
+            self.assertEqual(target.read_text(encoding="utf-8"), "edited by me\n")
+            self.assertTrue(any("changed it" in k["reason"] for k in undone["undone"]["kept"]))
+
+    def test_second_operation_waits_then_says_another_is_running(self) -> None:
+        with TempHome() as env:
+            first = cs.acquire_lock(env.ctx)
+            try:
+                with patch.object(cs, "LOCK_WAIT_SECONDS", 0.3):
+                    with self.assertRaises(cs.SyncError) as cm:
+                        cs.acquire_lock(env.ctx)
+                self.assertIn("Another Sync Mesh operation", str(cm.exception))
+            finally:
+                first.close()
+            cs.acquire_lock(env.ctx).close()
+
+    def test_cli_catalogue_text_lists_item_ids(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            add_catalogue_content(repo)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            out = cs.cmd_catalogue(env.ctx, argparse_ns(text=True))
+            self.assertIn("(id: theme:tokyo-night)", out["text"])
+            self.assertIn("Themes", out["text"])
+
+
+class CatalogueModelJsTests(unittest.TestCase):
+    def test_selection_sends_only_picked_items_that_have_work(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = f"""
+const fs = require('fs'); const vm = require('vm');
+const code = fs.readFileSync({json.dumps(str(ROOT / "Model.js"))}, 'utf8').replace(/^\\.pragma\\s+library\\s*/m, '');
+const ctx = {{}}; vm.createContext(ctx); vm.runInContext(code, ctx);
+const e = [
+  {{id: 'theme:a', category: 'themes', name: 'A', can_apply: true, can_publish: false, repo_bytes: 10, state: 'new'}},
+  {{id: 'plugin:p', category: 'plugins', name: 'P', can_apply: true, can_publish: true, runs_code: true, state: 'update'}},
+  {{id: 'theme:b', category: 'themes', name: 'B', can_apply: false, can_publish: false, state: 'same'}},
+  {{id: 'theme:c', category: 'themes', name: 'C', can_apply: true, can_publish: false, state: 'new'}}
+];
+const sel = ctx.catalogueSelection(e, {{'theme:a': true, 'plugin:p': true, 'theme:b': true}}, 'apply');
+const pub = ctx.catalogueSelection(e, {{'theme:a': true, 'plugin:p': true}}, 'publish');
+const cat = ctx.pickCategory(e, {{}}, 'themes', 'apply', true);
+console.log(JSON.stringify({{sel, pub, cat, counts: ctx.catalogueCounts(e), short: ctx.entriesForCategory(e, 'themes', false).length}}));
+"""
+        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out["sel"]["args"], ["--item", "theme:a", "--item", "plugin:p"])
+        self.assertEqual(out["sel"]["codeNames"], ["P"])
+        self.assertEqual(out["sel"]["nothing"], ["B"])
+        self.assertEqual(out["pub"]["args"], ["--item", "plugin:p"])
+        self.assertEqual(out["cat"], {"theme:a": True, "theme:c": True})
+        self.assertEqual(out["counts"], {"receive": 3, "send": 0})
+        self.assertEqual(out["short"], 2)
 
 
 if __name__ == "__main__":

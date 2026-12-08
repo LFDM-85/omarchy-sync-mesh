@@ -404,3 +404,134 @@ function relativeAgo(iso) {
   if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago"
   return Math.floor(seconds / 86400) + "d ago"
 }
+
+// ---------------------------------------------------------------- catalogue
+// The catalogue (diff.catalogue from the backend) lists every plugin, theme,
+// AI skill, shortcut and config file as one pickable entry. Picks are a map
+// of entry id -> true. Only picked entries are ever sent to the backend.
+
+function formatBytes(n) {
+  var v = Number(n || 0)
+  var units = ["B", "KB", "MB", "GB"]
+  var i = 0
+  while (v >= 1024 && i < units.length - 1) { v = v / 1024; i++ }
+  if (i === 0) return Math.round(v) + " B"
+  return (v < 10 ? v.toFixed(1) : String(Math.round(v))) + " " + units[i]
+}
+
+function entriesForCategory(entries, cat, showSame) {
+  var out = []
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e.category !== cat) continue
+    if (!showSame && e.state === "same") continue
+    out.push(e)
+  }
+  return out
+}
+
+function canDo(entry, direction) {
+  if (!entry) return false
+  return direction === "apply" ? !!entry.can_apply : !!entry.can_publish
+}
+
+// Backend arguments for the picked entries in one direction, plus what the
+// confirm step needs to say: the names that will change, those that run code,
+// and picked entries that have nothing to do in this direction.
+function catalogueSelection(entries, picks, direction) {
+  var list = entries || []
+  var map = picks || {}
+  var args = []
+  var names = []
+  var codeNames = []
+  var nothing = []
+  var bytes = 0
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (!map[e.id]) continue
+    if (!canDo(e, direction)) { nothing.push(e.name); continue }
+    args.push("--item", e.id)
+    names.push(e.name)
+    if (e.runs_code) codeNames.push(e.name)
+    bytes += Number(direction === "apply" ? e.repo_bytes : e.local_bytes) || 0
+  }
+  return { args: args, names: names, codeNames: codeNames, nothing: nothing, count: names.length, bytes: bytes }
+}
+
+function pickedCount(entries, picks) {
+  var n = 0
+  var list = entries || []
+  var map = picks || {}
+  for (var i = 0; i < list.length; i++) if (map[list[i].id]) n++
+  return n
+}
+
+// Tick every entry of a category that has something to do in `direction`.
+function pickCategory(entries, picks, cat, direction, on) {
+  var next = {}
+  var keys = Object.keys(picks || {})
+  for (var k = 0; k < keys.length; k++) next[keys[k]] = picks[keys[k]]
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e.category !== cat) continue
+    if (on && !canDo(e, direction)) continue
+    next[e.id] = !!on
+  }
+  return next
+}
+
+// Lines for the result card after Send / Apply.
+function reportLines(report) {
+  if (!report) return []
+  var out = []
+  var moved = report.moved || []
+  for (var i = 0; i < moved.length; i++) {
+    var g = moved[i]
+    var items = (g.items || []).slice(0, 4).join(", ")
+    var more = (g.items || []).length > 4 ? " +" + ((g.items || []).length - 4) + " more" : ""
+    var size = Number(g.bytes || 0) > 0 ? " · " + formatBytes(g.bytes) : ""
+    out.push(g.title + ": " + items + more + size)
+  }
+  return out
+}
+
+function leftOutLines(report, limit) {
+  if (!report) return []
+  var list = report.left_out || []
+  var n = limit || 6
+  var out = []
+  for (var i = 0; i < list.length && i < n; i++) out.push(list[i].path + " — " + list[i].reason)
+  var total = Number(report.left_out_count || list.length)
+  if (total > n) out.push("… and " + (total - n) + " more")
+  return out
+}
+
+function catalogueStateShort(state) {
+  switch (String(state || "")) {
+    case "same": return "Same"
+    case "new": return "New"
+    case "update": return "Update"
+    case "changed-here": return "Changed here"
+    case "only-here": return "Only here"
+    case "conflict": return "Both changed"
+    case "removed-in-repo": return "Deleted in repo"
+    case "removed-here": return "Deleted here"
+    default: return String(state || "")
+  }
+}
+
+// Counts for the Sync tab: items the repo could bring here, items this
+// machine could send.
+function catalogueCounts(entries) {
+  var toReceive = 0
+  var toSend = 0
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var st = list[i].state
+    if (list[i].can_apply && (st === "new" || st === "update" || st === "conflict" || st === "removed-in-repo")) toReceive++
+    if (list[i].can_publish && (st === "only-here" || st === "changed-here" || st === "conflict" || st === "removed-here")) toSend++
+  }
+  return { receive: toReceive, send: toSend }
+}

@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -15,10 +16,10 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
-  readonly property color muted: Color.muted
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
+  readonly property color muted: Commons.Color.muted
   readonly property color dim: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.65)
   readonly property color cardBg: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.05)
   readonly property color cardBorder: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.12)
@@ -51,6 +52,25 @@ Panel {
   property var themeDiff: null
   property bool openOnChanges: false
   property bool showingHidden: false
+  // Catalogue: every plugin / theme / skill / shortcut / file as one entry.
+  property var catalogue: ({ entries: [], categories: [] })
+  property var catPicks: ({})
+  property var openCats: ({})
+  property bool showSame: false
+  // Long operations: progress lines streamed on stderr, elapsed time, retry.
+  property string progressText: ""
+  property double busySince: 0
+  property int busySeconds: 0
+  property var lastArgs: []
+  property string lastStdinData: ""
+  property var lastFailure: null
+  property var lastReport: null
+  readonly property var catalogueEntries: (catalogue && catalogue.entries) ? catalogue.entries : []
+  readonly property var catalogueCategories: (catalogue && catalogue.categories) ? catalogue.categories : []
+  readonly property var applySelection: Model.catalogueSelection(catalogueEntries, catPicks, "apply")
+  readonly property var publishSelection: Model.catalogueSelection(catalogueEntries, catPicks, "publish")
+  readonly property var catCounts: Model.catalogueCounts(catalogueEntries)
+  readonly property bool firstSync: configured && !(status && status.has_baseline)
 
   readonly property bool configured: !!(status && status.configured)
   // A profile published here but never applied from another machine is treated
@@ -590,6 +610,127 @@ Panel {
       run(["resync", "--side", "local"])
     } else if (kind === "install-apps") {
       run(["install-apps"])
+    } else if (kind === "apply-items") {
+      run(["apply", "--explicit"].concat(applySelection.args))
+    } else if (kind === "publish-items") {
+      run(["publish", "--push", "--explicit"].concat(publishSelection.args))
+    } else if (kind === "receive-all") {
+      run(["sync", "--yes"])
+    } else if (kind === "undo") {
+      run(["undo"])
+    }
+  }
+
+  function toggleCatalogue(id) {
+    var next = cloneMap(catPicks)
+    next[id] = !next[id]
+    catPicks = next
+  }
+
+  function toggleCategory(id) {
+    var next = cloneMap(openCats)
+    next[id] = !next[id]
+    openCats = next
+  }
+
+  // Apply / Send the ticked catalogue entries, after a confirm that names them.
+  function requestCatalogue(direction) {
+    var sel = direction === "apply" ? applySelection : publishSelection
+    if (conflictFiles.length > 0) {
+      lastError = "Resolve the git conflicts at the top of Choose first."
+      activeTab = 1
+      return
+    }
+    if (sel.count === 0) {
+      lastError = direction === "apply"
+        ? "Tick the items you want on this machine in Choose first."
+        : "Tick the items you want to send in Choose first."
+      activeTab = 1
+      return
+    }
+    confirmKind = direction === "apply" ? "apply-items" : "publish-items"
+  }
+
+  function requestReceiveAll() {
+    if (firstSync) confirmKind = "receive-all"
+    else syncNow()
+  }
+
+  function raiseLimit(key, mib) {
+    run(["settings", "--set", key + "=" + Math.round(mib)])
+  }
+
+  function retryLast() {
+    if (lastArgs.length === 0) return
+    run(lastArgs, lastStdinData)
+  }
+
+  function confirmText() {
+    var k = confirmKind
+    var sel, list
+    if (k === "apply-items" || k === "publish-items") {
+      sel = k === "apply-items" ? applySelection : publishSelection
+      list = sel.names.slice(0, 8).join(", ") + (sel.names.length > 8 ? ", and " + (sel.names.length - 8) + " more" : "")
+      if (k === "apply-items")
+        return "Apply " + sel.count + " item" + (sel.count === 1 ? "" : "s") + " (" + Model.formatBytes(sel.bytes) + ") to this machine: " + list
+          + ". Nothing else changes. A timestamped backup is written first, and Undo last apply puts it all back."
+      return "Send " + sel.count + " item" + (sel.count === 1 ? "" : "s") + " (" + Model.formatBytes(sel.bytes) + ") from this machine to the repo, commit and upload: " + list + "."
+    }
+    if (k === "receive-all")
+      return "First sync on this machine: take every safe item from the repo (configs, themes, shortcuts, AI instructions)? Local copies are overwritten after a backup, and Undo last apply restores them. Plugins, hooks and scripts that run code are included only if they changed in the repo; to choose item by item, cancel and open Choose."
+    if (k === "undo")
+      return "Undo the last apply? Files it overwrote get their old content back and files it created are removed (unless you edited them since)."
+    if (k === "publish")
+      return syncState === "empty"
+        ? "Seed this private GitHub repo with the checked items from this machine, then push? Keep the repo private so shortcuts, hooks, and scripts are not public."
+        : "Copy the checked local shortcuts, plugins, and files into the repo, commit, and push?"
+    if (k === "apply")
+      return "Apply the checked incoming shortcuts, plugins, and files onto this machine? A timestamped backup is written first."
+    if (k === "switch-repo")
+      return "Point this machine at a different git repo? Local files are not deleted. The new repo is cloned and checked before anything is applied."
+    if (k === "resync-repo")
+      return "Make this machine match the git repo? Incoming plugins, shortcuts, theme, and configs overwrite local copies. A timestamped backup is written first. Extra files that exist only on this machine are left in place."
+    if (k === "resync-local")
+      return "Send every portable item from this machine (Hyprland, shell and bar, terminals, themes with wallpapers, plugins, AI skills and agents, app lists) to the repo, commit and upload? Afterwards you get a list of what was sent and what was left out and why."
+    if (k === "install-apps")
+      return "Open a terminal and install the applications listed in this sync profile? Your package manager may ask for your password."
+    return "Unlink the config repo on this machine? Local files are left as they are."
+  }
+
+  function confirmWarning() {
+    var k = confirmKind
+    if (k === "apply-items") {
+      var w = []
+      if (applySelection.codeNames.length > 0)
+        w.push("These run code on this machine: " + applySelection.codeNames.join(", ") + ".")
+      if (applySelection.nothing.length > 0)
+        w.push("Already the same here, skipped: " + applySelection.nothing.slice(0, 5).join(", ") + (applySelection.nothing.length > 5 ? "…" : "") + ".")
+      return w.join("\n")
+    }
+    if (k === "publish-items" && publishSelection.nothing.length > 0)
+      return "Not on this machine or already in the repo, skipped: " + publishSelection.nothing.slice(0, 5).join(", ") + (publishSelection.nothing.length > 5 ? "…" : "") + "."
+    if (k === "apply" || k === "publish") {
+      var names = root.selectedRemovals(k)
+      if (names.length === 0) return ""
+      var where = k === "apply" ? "deleted from this machine" : "deleted from the repo"
+      return names.length + (names.length === 1 ? " item" : " items") + " will be " + where + ":\n" + names.slice(0, 8).join(", ") + (names.length > 8 ? ", and " + (names.length - 8) + " more" : "")
+    }
+    return ""
+  }
+
+  function confirmButtonText() {
+    switch (confirmKind) {
+      case "disconnect": return "Unlink"
+      case "switch-repo": return "Switch repo"
+      case "resync-repo": return "Take repo"
+      case "resync-local": return "Send everything"
+      case "install-apps": return "Install apps"
+      case "publish": return syncState === "empty" ? "Seed & push" : "Publish"
+      case "publish-items": return "Send"
+      case "apply-items": return "Apply"
+      case "receive-all": return "Take every safe item"
+      case "undo": return "Undo"
+      default: return "Apply"
     }
   }
 
@@ -675,6 +816,14 @@ Panel {
     pluginDiffs = (data.diff && data.diff.plugins) ? data.diff.plugins : []
     bundleDiffs = (data.diff && data.diff.bundles) ? data.diff.bundles : []
     themeDiff = (data.diff && data.diff.theme) ? data.diff.theme : null
+    catalogue = (data.diff && data.diff.catalogue) ? data.diff.catalogue : ({ entries: [], categories: [] })
+    var kept = {}
+    var ents = catalogue.entries || []
+    for (var ci = 0; ci < ents.length; ci++) {
+      var cid = ents[ci].id
+      if (catPicks[cid] && (ents[ci].can_apply || ents[ci].can_publish)) kept[cid] = true
+    }
+    catPicks = kept
     if (data.sync_state && status)
       status = Object.assign({}, status, { sync_state: data.sync_state })
     if (!editingRepo && status.repo_url)
@@ -698,11 +847,29 @@ Panel {
     }
     busy = true
     lastError = ""
+    lastFailure = null
+    progressText = ""
+    busySince = Date.now()
+    busySeconds = 0
+    if (args[0] !== "snapshot" || lastArgs.length === 0 || lastArgs[0] === "snapshot") {
+      lastArgs = args
+      lastStdinData = String(stdinData || "")
+    }
     pendingAction = args[0] || ""
     syncProc.command = ["python3", "-u", root.scriptPath].concat(args)
     syncProc.running = true
     if (stdinData) {
       syncProc.write(String(stdinData) + "\n")
+    }
+  }
+
+  function handleProgress(line) {
+    var raw = String(line || "")
+    if (raw.indexOf("@@progress ") !== 0) return
+    try {
+      var p = JSON.parse(raw.substring(11))
+      progressText = String(p.text || "")
+    } catch (e) {
     }
   }
 
@@ -724,8 +891,14 @@ Panel {
       lastError = "Could not parse sync helper output."
       return
     }
+    progressText = ""
+    if (data.report) lastReport = data.report
     if (!data.ok) {
+      lastFailure = data
       lastError = String(data.error || "Sync failed.")
+      // A linked machine whose refresh failed (repo over a limit, network)
+      // stays on the linked view with Retry / Raise limit, not on first-time setup.
+      if (data.status && data.status.configured && !configured) status = data.status
       if (data.both) activeTab = 1
       if (data.conflicts && data.conflicts.length > 0) {
         status = Object.assign({}, status, { conflicts: data.conflicts, sync_state: "conflicts", configured: true })
@@ -738,10 +911,11 @@ Panel {
       editingRepo = false
     if (data.status || data.configured === false || data.disconnected)
       applySnapshot(data)
-    if (data.needs_review) {
+    if (data.needs_review || data.needs_choice) {
       activeTab = 1
       lastMessage = String(data.message || "Local edits need a decision.")
     }
+    if (data.undone) lastReport = null
     if (data.push_error)
       lastError = String(data.push_error)
     if (data.disconnected) {
@@ -788,7 +962,17 @@ Panel {
         }
       }
     }
-    stderr: StdioCollector { waitForEnd: true }
+    // The helper streams "@@progress {json}" lines on stderr while it works.
+    stderr: SplitParser {
+      onRead: function(line) { root.handleProgress(line) }
+    }
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.busy
+    onTriggered: root.busySeconds = Math.floor((Date.now() - root.busySince) / 1000)
   }
 
   IpcHandler {
@@ -823,7 +1007,7 @@ Panel {
     radius: 4
     color: root.stateColor
     border.width: 1
-    border.color: root.bar ? root.bar.background : Color.background
+    border.color: root.bar ? root.bar.background : Commons.Color.background
     anchors.right: parent.right
     anchors.top: parent.top
     anchors.rightMargin: 1
@@ -861,8 +1045,8 @@ Panel {
       }
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh(true)
-        else if (t === "a" || t === "A") root.requestApply()
-        else if (t === "p" || t === "P") root.requestPublish()
+        else if (t === "a" || t === "A") root.requestCatalogue("apply")
+        else if (t === "p" || t === "P") root.requestCatalogue("publish")
         else if (t === "c" || t === "C") root.reviewChanges()
         else if (t >= "1" && t <= String(root.tabs.length)) root.activeTab = parseInt(t) - 1
       }
@@ -941,7 +1125,8 @@ Panel {
               textFormat: Text.PlainText
               text: !root.configured
                 ? "Connect a repository to activate the mesh"
-                : (root.pendingAction === "connect" ? "Scanning your sync mesh…" : "Synchronizing…")
+                : ((root.progressText || (root.pendingAction === "connect" ? "Downloading the config repo…" : "Working…"))
+                  + (root.busySeconds >= 3 ? "  (" + root.busySeconds + " s)" : ""))
               color: root.stateColor
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -963,6 +1148,40 @@ Panel {
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
           horizontalAlignment: Text.AlignHCenter
+        }
+
+        Row {
+          visible: root.lastError !== "" && !root.busy && (root.lastArgs.length > 0 || !!(root.lastFailure && root.lastFailure.suggested_mib))
+          anchors.horizontalCenter: parent.horizontalCenter
+          spacing: Style.space(8)
+          Button {
+            visible: root.lastArgs.length > 0
+            text: "Retry"
+            iconText: "󰑐"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.caption
+            bordered: true
+            onClicked: root.retryLast()
+          }
+          Button {
+            visible: !!(root.lastFailure && root.lastFailure.suggested_mib && root.lastFailure.limit)
+            text: root.lastFailure && root.lastFailure.suggested_mib
+              ? ("Raise limit to " + Model.formatBytes(Number(root.lastFailure.suggested_mib) * 1048576) + " and retry")
+              : ""
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.caption
+            bordered: true
+            onClicked: {
+              var f = root.lastFailure
+              var again = root.lastArgs
+              var again_stdin = root.lastStdinData
+              root.raiseLimit(String(f.limit), Number(f.suggested_mib))
+              root.pendingArgs = again
+              root.pendingStdin = again_stdin
+            }
+          }
         }
 
         Text {
@@ -1127,7 +1346,7 @@ Panel {
             id: loader
             width: parent.width
             sourceComponent: {
-              if (root.activeTab === 1) return root.sourceMachine ? tabConfigsComp : tabChangesComp
+              if (root.activeTab === 1) return tabChangesComp
               return tabOverviewComp
             }
           }
@@ -1147,7 +1366,7 @@ Panel {
           anchors.centerIn: parent
           width: Math.min(parent.width - Style.space(24), Style.space(360))
           implicitHeight: confirmCol.implicitHeight + Style.space(28)
-          color: Color.popups.background
+          color: Commons.Color.popups.background
           borderSpec: Border.flat(root.accent, Style.normalBorderWidth)
           radius: Style.cornerRadius
           padding: Style.space(16)
@@ -1166,21 +1385,7 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.confirmKind === "apply"
-                ? "Apply the checked incoming shortcuts, plugins, and files onto this machine? A timestamped backup is written first."
-                : root.confirmKind === "publish"
-                  ? (root.syncState === "empty"
-                    ? "Seed this private GitHub repo with the checked items from this machine, then push? Keep the repo private so shortcuts, hooks, and scripts are not public."
-                    : "Copy the checked local shortcuts, plugins, and files into the repo, commit, and push?")
-                  : root.confirmKind === "switch-repo"
-                    ? "Point this machine at a different git repo? Local files are not deleted. The new repo is cloned and checked before anything is applied."
-                    : root.confirmKind === "resync-repo"
-                      ? "Make this machine match the git repo? Incoming plugins, shortcuts, theme, and configs overwrite local copies. A timestamped backup is written first. Extra files that exist only on this machine are left in place."
-                      : root.confirmKind === "resync-local"
-                        ? "Publish every portable plugin, shortcut, theme, and configuration from this machine to the repo, then push? The repo becomes the new source of truth."
-                        : root.confirmKind === "install-apps"
-                          ? "Open a terminal and install the applications listed in this sync profile? Your package manager may ask for your password."
-                        : "Unlink the config repo on this machine? Local files are left as they are."
+              text: root.confirmText()
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1190,14 +1395,8 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              visible: root.confirmKind === "apply" || root.confirmKind === "publish"
-              text: {
-                var names = root.selectedRemovals(root.confirmKind)
-                if (names.length === 0) return ""
-                var where = root.confirmKind === "apply" ? "deleted from this machine" : "deleted from the repo"
-                var head = names.length + (names.length === 1 ? " item" : " items") + " will be " + where + ":\n"
-                return head + names.slice(0, 8).join(", ") + (names.length > 8 ? ", and " + (names.length - 8) + " more" : "")
-              }
+              visible: text !== ""
+              text: root.confirmWarning()
               color: root.urgent
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1210,7 +1409,7 @@ Panel {
               width: parent.width
 
               Button {
-                text: root.confirmKind === "disconnect" ? "Unlink" : (root.confirmKind === "switch-repo" ? "Switch repo" : (root.confirmKind === "resync-repo" ? "Take repo" : (root.confirmKind === "resync-local" ? "Publish source" : (root.confirmKind === "install-apps" ? "Install apps" : (root.confirmKind === "publish" ? (root.syncState === "empty" ? "Seed & push" : "Publish") : "Apply")))))
+                text: root.confirmButtonText()
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 bordered: true
@@ -1239,9 +1438,14 @@ Panel {
         width: parent.width
         textFormat: Text.PlainText
         text: {
-          if (root.busy) return "Checking the source repository…"
-          if (root.alarming) return "This machine and the repository both changed. Open Choose to decide what to keep."
-          if (root.pending) return "To receive: " + root.incomingCount + " · To send: " + root.outgoingCount + ". Open Choose to review the items."
+          if (root.busy) return "Working… you can close this panel; the result shows here when it is done."
+          if (root.syncState === "error") return "Sync Mesh could not read the repo this time (see the message above). Nothing on this machine was changed."
+          if (root.syncState === "invalid") return "The linked repo does not look like an Omarchy config repo. Check the URL with Edit next to Remote."
+          if (root.syncState === "conflicts") return "Git could not merge automatically. Open Choose and pick a side for each conflicted file."
+          if (root.syncState === "empty") return "The repo is empty. Send this machine seeds it with everything portable; afterwards you see what was sent and what was left out."
+          if (root.firstSync) return "First time on this machine: open Choose items to see every plugin, theme, skill and setting in the repo and pick what to apply. Nothing changes until you confirm."
+          if (root.alarming) return "This machine and the repository both changed. Open Choose items to decide what to keep."
+          if (root.catCounts.receive + root.catCounts.send > 0) return "The repo has " + root.catCounts.receive + " item" + (root.catCounts.receive === 1 ? "" : "s") + " for this machine; this machine has " + root.catCounts.send + " to send. Open Choose items to pick them."
           var commit = root.status.remote_head || root.status.head || "current commit"
           return "Up to date with the source repository (" + commit + ")."
         }
@@ -1272,43 +1476,54 @@ Panel {
           width: parent.pillW
           icon: "󰅧"
           label: "To receive"
-          value: String(root.incomingCount)
-          highlightColor: root.incomingCount > 0 ? root.accent : root.foreground
+          value: String(root.catCounts.receive)
+          highlightColor: root.catCounts.receive > 0 ? root.accent : root.foreground
         }
         QuickPill {
           width: parent.pillW
           icon: "󰈸"
           label: "To send"
-          value: String(root.outgoingCount)
-          highlightColor: root.outgoingCount > 0 ? root.accent : root.foreground
+          value: String(root.catCounts.send)
+          highlightColor: root.catCounts.send > 0 ? root.accent : root.foreground
         }
       }
 
-      Row {
+      Grid {
         id: primaryActions
         width: parent.width
+        columns: 3
         spacing: Style.space(8)
         readonly property real actionWidth: (width - spacing * 2) / 3
 
         Button {
           width: primaryActions.actionWidth
-          visible: root.configured
-          text: "Receive from repo"
-          iconText: "󰑐"
-          tooltipText: "Fetch the source repo and apply every safe portable update"
+          text: "Choose items"
+          iconText: "󰦓"
+          tooltipText: "See everything in the repo item by item and pick what to apply or send (c)"
           foreground: root.foreground
           fontFamily: root.fontFamily
           bordered: true
-          enabled: !root.busy
-          onClicked: root.syncNow()
+          selected: root.firstSync
+          onClicked: root.reviewChanges()
         }
-
         Button {
           width: primaryActions.actionWidth
-          visible: root.configured
+          text: "Receive from repo"
+          iconText: "󰑐"
+          tooltipText: root.firstSync
+            ? "Take every safe item from the repo (asks first on a new machine)"
+            : "Fetch the repo and apply its updates; stops to ask when this machine changed too"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          bordered: true
+          enabled: !root.busy && root.syncState !== "empty"
+          onClicked: root.requestReceiveAll()
+        }
+        Button {
+          width: primaryActions.actionWidth
           text: "Send this machine"
           iconText: "󰓂"
-          tooltipText: "Use this machine as the source, then commit and push every portable config"
+          tooltipText: "Send everything portable from this machine to the repo, then see what was sent and what was left out"
           foreground: root.foreground
           fontFamily: root.fontFamily
           bordered: true
@@ -1317,7 +1532,6 @@ Panel {
         }
         Button {
           width: primaryActions.actionWidth
-          visible: root.configured
           text: "Set up apps"
           iconText: "󰏖"
           tooltipText: "Install applications saved in this profile"
@@ -1328,49 +1542,128 @@ Panel {
           onClicked: root.confirmKind = "install-apps"
         }
         Button {
-          visible: false
-          text: "Choose items"
-          iconText: "󰦓"
-          tooltipText: "Cherry-pick shortcuts, plugins, and files (c)"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          bordered: true
-          onClicked: root.reviewChanges()
-        }
-        Button {
-          visible: false
-          text: "Apply selection"
-          iconText: "󰁨"
-          tooltipText: "Apply checked incoming items (a)"
+          width: primaryActions.actionWidth
+          visible: !!(root.status && root.status.undo_available)
+          text: "Undo last apply"
+          iconText: "󰕌"
+          tooltipText: "Put back the files the last apply changed, from its backup"
           foreground: root.foreground
           fontFamily: root.fontFamily
           bordered: true
           enabled: !root.busy
-          onClicked: root.requestApply()
+          onClicked: root.confirmKind = "undo"
         }
-        Button {
-          visible: false
-          text: root.syncState === "empty" ? "Seed mesh" : "Publish"
-          iconText: "󰓂"
-          tooltipText: root.syncState === "empty"
-            ? "Seed the empty private repo from this machine, then push"
-            : "Publish checked local items (p)"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          bordered: true
-          enabled: !root.busy
-          onClicked: root.requestPublish()
+      }
+
+      CardBox {
+        visible: !!root.lastReport
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: {
+            var r = root.lastReport
+            if (!r) return ""
+            var verb = r.direction === "apply" ? "APPLIED TO THIS MACHINE" : "SENT TO THE REPO"
+            return verb + " · " + r.files + " file" + (r.files === 1 ? "" : "s") + " · " + Model.formatBytes(r.bytes)
+          }
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          wrapMode: Text.WordWrap
         }
-        Button {
-          visible: false
-          text: "Pull"
-          iconText: "󰁅"
-          tooltipText: "Merge the commits origin has into the local clone"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          bordered: true
-          enabled: !root.busy
-          onClicked: root.pullRemote()
+        Repeater {
+          model: Model.reportLines(root.lastReport)
+          Text {
+            required property var modelData
+            width: parent.width
+            textFormat: Text.PlainText
+            text: "• " + String(modelData)
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+        }
+        Text {
+          visible: !!root.lastReport && Number(root.lastReport.files || 0) === 0 && (root.lastReport.moved || []).length === 0
+          width: parent.width
+          textFormat: Text.PlainText
+          text: "Nothing needed to move: both sides already match."
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+        Text {
+          visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 0
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.lastReport ? ("LEFT OUT (" + root.lastReport.left_out_count + ") AND WHY") : ""
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+        Repeater {
+          model: Model.leftOutLines(root.lastReport, 8)
+          Text {
+            required property var modelData
+            width: parent.width
+            textFormat: Text.PlainText
+            text: "• " + String(modelData)
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+        }
+      }
+
+      CardBox {
+        visible: !!(root.status && root.status.storage)
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(storageText.implicitHeight, raiseBtn.implicitHeight)
+          Text {
+            id: storageText
+            anchors.left: parent.left
+            anchors.right: raiseBtn.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: {
+              var s = root.status.storage || {}
+              var lim = s.limits || {}
+              return "Storage: repo files " + Model.formatBytes(s.worktree_bytes)
+                + " · history " + Model.formatBytes(s.history_bytes)
+                + (s.partial_clone ? " (slim copy: old file versions stay on the server)" : "")
+                + "\nLimits: clone " + Model.formatBytes(Number(lim.max_clone_mib || 0) * 1048576)
+                + " · per apply/send " + Model.formatBytes(Number(lim.max_operation_mib || 0) * 1048576)
+                + " · per file " + Number(lim.max_file_mib || 0) + " MB"
+                + (Number(s.cleaned_bytes || 0) > 0 ? "\nCleaned " + Model.formatBytes(s.cleaned_bytes) + " left behind by an interrupted download." : "")
+            }
+            color: (root.status.storage && root.status.storage.near_limit) ? root.urgent : root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+          Button {
+            id: raiseBtn
+            visible: !!(root.status.storage && root.status.storage.near_limit)
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Raise limit"
+            fontSize: Style.font.caption
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            bordered: true
+            enabled: !root.busy
+            onClicked: {
+              var lim = (root.status.storage && root.status.storage.limits) || {}
+              root.raiseLimit("max_clone_mib", Number(lim.max_clone_mib || 8192) * 2)
+            }
+          }
         }
       }
 
@@ -1487,9 +1780,9 @@ Panel {
           }
         }
         TablePair { label: "Ahead / behind"; value: String(root.status.ahead || 0) + " / " + String(root.status.behind || 0) }
-        TablePair { label: "Last auto-apply"; value: Model.relativeAgo(root.status.last_apply_at) }
+        TablePair { label: "Last apply"; value: Model.relativeAgo(root.status.last_apply_at) }
         TablePair { label: "Last plugin publish"; value: Model.relativeAgo(root.status.last_publish_at) }
-        TablePair { label: "Plugin"; value: "Sync Mesh " + String((root.status && root.status.plugin_version) || "1.3.1") }
+        TablePair { label: "Plugin"; value: "Sync Mesh " + String((root.status && root.status.plugin_version) || "1.4.0") }
         TablePair {
           label: "Theme"
           value: {
@@ -1519,42 +1812,6 @@ Panel {
         wrapMode: Text.WordWrap
       }
 
-      Column {
-        visible: root.hasReviewable
-        width: parent.width
-        spacing: Style.space(10)
-
-        PanelSeparator { foreground: root.foreground }
-
-        Text {
-          width: parent.width
-          textFormat: Text.PlainText
-          text: "Incoming is from git (Apply). Outgoing is this machine (Publish). Press a group to expand and tick each item."
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.WordWrap
-        }
-
-        ChangeSection {
-          title: "Receive"
-          subtitle: "Repo → this machine"
-          mixed: true
-          files: root.incomingItems
-        }
-        ChangeSection {
-          title: "Send"
-          subtitle: "This machine → repo"
-          mixed: true
-          files: root.outgoingItems
-        }
-        ChangeSection {
-          title: "Both sides"
-          subtitle: "Pick Keep local or Take repo on each row"
-          mixed: true
-          files: root.bothItems
-        }
-      }
     }
   }
 
@@ -1562,119 +1819,69 @@ Panel {
     id: tabChangesComp
     Column {
       width: parent.width
-      spacing: Style.space(12)
+      spacing: Style.space(10)
 
       Text {
         width: parent.width
         textFormat: Text.PlainText
-        text: root.showingHidden
-          ? "Hidden changes are ignored during sync. Press Unhide on any item to restore it."
-          : "Choose exactly what this machine should receive. Select incoming plugins, themes, shortcuts, and configurations; leave anything unticked unchanged."
+        text: "Everything in your config repo and on this machine, item by item. Tick what you want, then Apply ticked to this machine or Send ticked to the repo. Only ticked items change, and a backup is written before anything is applied."
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.WordWrap
       }
 
-      Text {
-        visible: !root.showingHidden && root.unresolvedBoth > 0
+      Flow {
         width: parent.width
-        textFormat: Text.PlainText
-        text: "Checked items that changed on both sides still need Keep local or Take repo."
-        color: root.urgent
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
-      }
-
-      Row {
         spacing: Style.space(6)
         Button {
-          text: "Select incoming"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.bulkPick("in")
-        }
-        Button {
-          text: "Select local"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.bulkPick("out")
-        }
-        Button {
-          text: "Select all"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.bulkPick("all")
-        }
-        Button {
-          text: "Clear"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.bulkPick("none")
-        }
-        Button {
-          text: root.showingHidden ? "Active changes" : ("Hidden (" + root.hiddenCount + ")")
-          iconText: root.showingHidden ? "󰦓" : "󰈉"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          selected: root.showingHidden
-          bordered: true
-          onClicked: root.showingHidden = !root.showingHidden
-        }
-      }
-
-      Row {
-        visible: !root.showingHidden
-        spacing: Style.space(8)
-        Button {
-          visible: root.syncState !== "empty"
-          text: "Apply selected"
+          text: "Apply ticked to this machine (" + root.applySelection.count + ")"
           iconText: "󰁨"
           foreground: root.foreground
           fontFamily: root.fontFamily
+          fontSize: Style.font.caption
           bordered: true
-          enabled: !root.busy
-          onClicked: root.requestApply()
+          enabled: !root.busy && root.applySelection.count > 0
+          onClicked: root.requestCatalogue("apply")
         }
         Button {
-          text: root.syncState === "empty" ? "Publish selected" : "Publish selected"
+          text: "Send ticked to the repo (" + root.publishSelection.count + ")"
           iconText: "󰓂"
           foreground: root.foreground
           fontFamily: root.fontFamily
+          fontSize: Style.font.caption
           bordered: true
-          enabled: !root.busy
-          onClicked: root.requestPublish()
+          enabled: !root.busy && root.publishSelection.count > 0
+          onClicked: root.requestCatalogue("publish")
+        }
+        Button {
+          text: "Untick all"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          enabled: Model.pickedCount(root.catalogueEntries, root.catPicks) > 0
+          onClicked: root.catPicks = ({})
         }
       }
 
       Toggle {
-        visible: !root.showingHidden
         width: parent.width
-        label: "Include display layout"
-        description: "hypr/monitors.lua is machine-specific and skipped by default unless enabled here."
-        checked: root.includeMachine
+        label: "Show items that are already the same"
+        description: "Off: only items that differ between this machine and the repo are listed."
+        checked: root.showSame
         foreground: root.foreground
         accent: root.accent
         fontFamily: root.fontFamily
-        titleSize: Style.font.body
+        titleSize: Style.font.bodySmall
         descriptionSize: Style.font.caption
-        onClicked: {
-          root.includeMachine = !root.includeMachine
-          Qt.callLater(function() { root.seedPicks() })
-        }
+        onClicked: root.showSame = !root.showSame
       }
 
       Column {
-        visible: !root.showingHidden && root.conflictFiles.length > 0
+        visible: root.conflictFiles.length > 0
         width: parent.width
         spacing: Style.space(6)
-        PanelSectionHeader { text: "GIT CONFLICTS"; foreground: root.foreground; fontFamily: root.fontFamily }
+        PanelSectionHeader { text: "GIT CONFLICTS — PICK A SIDE FOR EACH"; foreground: root.foreground; fontFamily: root.fontFamily }
         Repeater {
           model: root.conflictFiles
           FileRow {
@@ -1705,614 +1912,246 @@ Panel {
         }
       }
 
-      ChangeSection {
-        visible: !root.showingHidden && root.incomingItems.length > 0
-        title: "Incoming"
-        subtitle: "From the repo — Apply"
-        mixed: true
-        files: root.incomingItems
-      }
-      ChangeSection {
-        visible: !root.showingHidden && root.outgoingItems.length > 0
-        title: "Outgoing"
-        subtitle: "This machine — Publish"
-        mixed: true
-        files: root.outgoingItems
-      }
-      ChangeSection {
-        visible: !root.showingHidden && root.bothItems.length > 0
-        title: "Both sides"
-        subtitle: "Pick Keep local or Take repo on each row"
-        mixed: true
-        files: root.bothItems
-      }
-
-      Column {
-        visible: !root.showingHidden && !root.hasReviewable
+      Text {
+        visible: root.catalogueEntries.length === 0
         width: parent.width
-        spacing: Style.space(8)
-        Text {
-          width: parent.width
-          textFormat: Text.PlainText
-          text: root.hiddenCount > 0
-            ? ("No active config differences (" + root.hiddenCount + " ignored).")
-            : "No portable config differences. This machine matches the repo."
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          horizontalAlignment: Text.AlignHCenter
-        }
-        Button {
-          visible: root.hiddenCount > 0
-          text: "Check ignored syncs (" + root.hiddenCount + ")"
-          iconText: "󰈉"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          bordered: true
-          anchors.horizontalCenter: parent.horizontalCenter
-          onClicked: root.showingHidden = true
-        }
+        textFormat: Text.PlainText
+        text: root.busy ? "Reading the repo…" : "Nothing to list yet. Press r to refresh."
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        horizontalAlignment: Text.AlignHCenter
       }
 
-      Column {
-        visible: root.showingHidden
-        width: parent.width
-        spacing: Style.space(8)
-
-        Row {
+      Repeater {
+        model: root.catalogueCategories
+        Column {
+          id: catBlock
+          required property var modelData
+          readonly property var rows: Model.entriesForCategory(root.catalogueEntries, modelData.id, root.showSame)
+          readonly property bool expanded: !!root.openCats[modelData.id]
+          visible: rows.length > 0
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(4)
 
-          Item {
-            width: parent.width - unhideAllBtn.width - parent.spacing
-            implicitHeight: hiddenDescCol.implicitHeight
-            anchors.verticalCenter: parent.verticalCenter
-            Column {
-              id: hiddenDescCol
-              width: parent.width
-              spacing: 2
-              Text {
-                textFormat: Text.PlainText
-                text: "HIDDEN SYNCS (" + root.hiddenCount + ")"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: "These changes are ignored and will not sync."
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-              }
-            }
-          }
-
-          Button {
-            id: unhideAllBtn
-            text: "Unhide all"
-            iconText: "󰈈"
-            fontSize: Style.font.caption
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            enabled: !root.busy && root.hiddenCount > 0
-            bordered: true
-            anchors.verticalCenter: parent.verticalCenter
-            onClicked: root.unhideAll()
-          }
-        }
-
-        Text {
-          visible: root.hiddenCount === 0
-          width: parent.width
-          textFormat: Text.PlainText
-          text: "No hidden changes. Click 'Hide' on any incoming or outgoing change to ignore it."
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          horizontalAlignment: Text.AlignHCenter
-        }
-
-        Repeater {
-          model: root.hiddenItems
           Rectangle {
-            id: hiddenRowBox
-            required property var modelData
             width: parent.width
-            implicitHeight: hiddenRowInner.implicitHeight + Style.space(16)
+            implicitHeight: catHead.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
-            color: root.cardBg
+            color: catHeadMa.containsMouse ? root.accentGlow : root.cardBg
             border.width: 1
             border.color: root.cardBorder
 
             Row {
-              id: hiddenRowInner
+              id: catHead
               anchors.left: parent.left
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               anchors.leftMargin: Style.space(10)
               anchors.rightMargin: Style.space(10)
-              spacing: Style.space(10)
-
-              Column {
-                width: parent.width - unhideRowBtn.width - parent.spacing
-                spacing: 2
-                anchors.verticalCenter: parent.verticalCenter
-
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: (hiddenRowBox.modelData.typeLabel ? hiddenRowBox.modelData.typeLabel + "  ·  " : "") + hiddenRowBox.modelData.label
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  font.bold: true
-                  wrapMode: Text.WordWrap
-                }
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: {
-                    var st = Model.fileStatusLabel(hiddenRowBox.modelData.status, hiddenRowBox.modelData.removal)
-                    var sum = String(hiddenRowBox.modelData.summary || "")
-                    return (st ? st + " · " : "") + sum + " · Ignored"
-                  }
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  wrapMode: Text.WordWrap
-                }
-              }
-
-              Button {
-                id: unhideRowBtn
-                text: "Unhide"
-                iconText: "󰈈"
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
-                enabled: !root.busy
-                onClicked: root.unhideItem(hiddenRowBox.modelData.kind, hiddenRowBox.modelData.itemId)
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  Component {
-    id: shortcutsExtraComp
-    Column {
-      width: parent.width
-      spacing: Style.space(6)
-      PanelSectionHeader { text: "KEYBOARD BINDINGS (" + (root.inspect && root.inspect.shortcuts ? root.inspect.shortcuts.length : 0) + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-      Text {
-        textFormat: Text.PlainText
-        visible: !root.inspect || !root.inspect.shortcuts || root.inspect.shortcuts.length === 0
-        text: "No o.bind() shortcuts found in hypr/bindings.lua."
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-      Repeater {
-        model: root.inspect && root.inspect.shortcuts ? root.inspect.shortcuts : []
-        CardBox {
-          required property var modelData
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.keys
-              color: root.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-              width: parent.width * 0.42
-              wrapMode: Text.WordWrap
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.label
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              width: parent.width * 0.38
-              wrapMode: Text.WordWrap
-            }
-            Row {
-              spacing: Style.space(4)
-              anchors.verticalCenter: parent.verticalCenter
-              Rectangle {
-                width: Style.space(30)
-                height: Style.space(28)
-                radius: Style.cornerRadius > 0 ? Style.space(4) : 0
-                color: scFmMa.containsMouse ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
-                border.width: 1
-                border.color: scFmMa.containsMouse ? root.accent : root.cardBorder
-                Text {
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: "󰉋"
-                  color: scFmMa.containsMouse ? root.accent : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-                MouseArea {
-                  id: scFmMa
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.openFile("hypr/bindings.lua", "", "")
-                }
-              }
-              Rectangle {
-                width: Style.space(30)
-                height: Style.space(28)
-                radius: Style.cornerRadius > 0 ? Style.space(4) : 0
-                color: scTermMa.containsMouse ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
-                border.width: 1
-                border.color: scTermMa.containsMouse ? root.accent : root.cardBorder
-                Text {
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: "󰞷"
-                  color: scTermMa.containsMouse ? root.accent : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-                MouseArea {
-                  id: scTermMa
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.openTerminal("hypr/bindings.lua", "", "")
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  Component {
-    id: pluginsExtraComp
-    Column {
-      width: parent.width
-      spacing: Style.space(6)
-      PanelSectionHeader { text: "INSTALLED PLUGINS (" + (root.inspect && root.inspect.plugins ? root.inspect.plugins.length : 0) + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-      Text {
-        textFormat: Text.PlainText
-        visible: !root.inspect || !root.inspect.plugins || root.inspect.plugins.length === 0
-        text: "No extra plugins in plugins/."
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-      Repeater {
-        model: root.inspect && root.inspect.plugins ? root.inspect.plugins : []
-        CardBox {
-          required property var modelData
-          Column {
-            width: parent.width
-            spacing: Style.space(4)
-            Row {
-              width: parent.width
               spacing: Style.space(8)
+
               Text {
                 textFormat: Text.PlainText
-                text: modelData.name || modelData.id
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: true
-                elide: Text.ElideRight
-                width: parent.width - ver.implicitWidth - Style.space(74)
-              }
-              Text {
-                id: ver
-                textFormat: Text.PlainText
-                text: modelData.version || ""
+                text: catBlock.expanded ? "▼" : "▶"
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 anchors.verticalCenter: parent.verticalCenter
               }
-              Row {
-                spacing: Style.space(4)
+              Column {
+                width: parent.width - Style.space(20) - catTickBtn.width - parent.spacing * 2
                 anchors.verticalCenter: parent.verticalCenter
-                Rectangle {
-                  width: Style.space(30)
-                  height: Style.space(28)
-                  radius: Style.cornerRadius > 0 ? Style.space(4) : 0
-                  color: plFmMa.containsMouse ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
-                  border.width: 1
-                  border.color: plFmMa.containsMouse ? root.accent : root.cardBorder
-                  Text {
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: "󰉋"
-                    color: plFmMa.containsMouse ? root.accent : root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                  }
-                  MouseArea {
-                    id: plFmMa
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.openFile("plugins/" + modelData.id, "", "")
-                  }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: catBlock.modelData.title
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  elide: Text.ElideRight
                 }
-                Rectangle {
-                  width: Style.space(30)
-                  height: Style.space(28)
-                  radius: Style.cornerRadius > 0 ? Style.space(4) : 0
-                  color: plTermMa.containsMouse ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
-                  border.width: 1
-                  border.color: plTermMa.containsMouse ? root.accent : root.cardBorder
-                  Text {
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: "󰞷"
-                    color: plTermMa.containsMouse ? root.accent : root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: {
+                    var _ = root.catPicks
+                    var m = catBlock.modelData
+                    var picked = Model.pickedCount(catBlock.rows, root.catPicks)
+                    return m.in_repo + " in the repo · " + m.to_apply + " can be applied · " + m.to_publish + " can be sent"
+                      + (picked > 0 ? " · " + picked + " ticked" : "")
                   }
-                  MouseArea {
-                    id: plTermMa
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.openTerminal("plugins/" + modelData.id, "", "")
-                  }
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
                 }
               }
+              Button {
+                id: catTickBtn
+                text: "Tick all to apply"
+                fontSize: Style.font.caption
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: catBlock.modelData.to_apply > 0
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: root.catPicks = Model.pickCategory(root.catalogueEntries, root.catPicks, catBlock.modelData.id, "apply", true)
+              }
             }
-            Text {
-              visible: String(modelData.description || "") !== ""
-              width: parent.width
-              textFormat: Text.PlainText
-              text: modelData.description
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
+            MouseArea {
+              id: catHeadMa
+              anchors.fill: parent
+              anchors.rightMargin: catTickBtn.width + Style.space(12)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.toggleCategory(catBlock.modelData.id)
             }
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.id
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+          }
+
+          Repeater {
+            model: catBlock.expanded ? catBlock.rows : []
+            CatalogueRow {
+              required property var modelData
+              width: catBlock.width
+              entry: modelData
             }
           }
         }
       }
 
-      PanelSectionHeader {
-        visible: root.inspect && root.inspect.bar
-        text: "BAR LAYOUT"
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
-      Repeater {
-        model: ["left", "center", "right"]
-        Column {
-          required property var modelData
-          width: parent.width
-          spacing: Style.space(4)
-          visible: root.inspect && root.inspect.bar && root.inspect.bar.widgets && (root.inspect.bar.widgets[modelData] || []).length > 0
-          Text {
-            textFormat: Text.PlainText
-            text: modelData.toUpperCase()
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: root.inspect && root.inspect.bar && root.inspect.bar.widgets ? (root.inspect.bar.widgets[modelData] || []).join("  ·  ") : ""
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-        }
-      }
-    }
-  }
-
-  Component {
-    id: hooksExtraComp
-    Column {
-      width: parent.width
-      spacing: Style.space(6)
-      PanelSectionHeader { text: "HOOKS (" + (root.inspect && root.inspect.hooks ? root.inspect.hooks.length : 0) + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-      Text {
-        textFormat: Text.PlainText
-        visible: !root.inspect || !root.inspect.hooks || root.inspect.hooks.length === 0
-        text: "No event hooks in omarchy/hooks/."
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-      Repeater {
-        model: root.inspect && root.inspect.hooks ? root.inspect.hooks : []
-        FileRow {
-          required property var modelData
-          width: parent.width
-          pathLabel: modelData.event + "/" + modelData.name
-          localPath: "~/.config/omarchy/hooks/" + modelData.event + ".d/" + modelData.name
-          summary: modelData.sample ? "Sample hook script" : "Active hook script"
-          statusLabel: modelData.sample ? "Sample" : "Hook"
-        }
-      }
-    }
-  }
-
-  Component {
-    id: binsExtraComp
-    Column {
-      width: parent.width
-      spacing: Style.space(6)
-      PanelSectionHeader { text: "HELPER SCRIPTS (" + (root.inspect && root.inspect.bins ? root.inspect.bins.length : 0) + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-      Text {
-        textFormat: Text.PlainText
-        visible: !root.inspect || !root.inspect.bins || root.inspect.bins.length === 0
-        text: "No scripts in bin/."
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-      Repeater {
-        model: root.inspect && root.inspect.bins ? root.inspect.bins : []
-        FileRow {
-          required property var modelData
-          width: parent.width
-          pathLabel: "bin/" + String(modelData)
-          localPath: "~/.local/bin/" + String(modelData)
-          summary: "Custom script in ~/.local/bin/"
-          statusLabel: "Script"
-        }
-      }
-    }
-  }
-
-  Component {
-    id: tabConfigsComp
-    Column {
-      width: parent.width
-      spacing: Style.space(12)
-
-      Text {
+      Column {
+        visible: root.hiddenCount > 0
         width: parent.width
-        textFormat: Text.PlainText
-        text: root.sourceMachine
-          ? "This is the source profile. It lists everything published to the repo; applying items here is intentionally disabled. Use Send this machine after changing this profile."
-          : "All configuration areas tracked by the repo and this machine, grouped by category. Press any category to review changes and inspect settings."
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
+        spacing: Style.space(6)
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.hiddenCount + " item" + (root.hiddenCount === 1 ? " is" : "s are") + " on your ignore list and never synced automatically. You can still tick them here."
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+        Button {
+          text: "Unhide all (" + root.hiddenCount + ")"
+          iconText: "󰈈"
+          fontSize: Style.font.caption
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          enabled: !root.busy
+          onClicked: root.unhideAll()
+        }
+      }
+    }
+  }
+
+  component CatalogueRow: Rectangle {
+    id: rowRoot
+    property var entry: ({})
+    readonly property bool picked: !!root.catPicks[String(entry.id || "")]
+    readonly property bool actionable: !!(entry.can_apply || entry.can_publish)
+    readonly property string entryState: String(entry.state || "")
+    implicitHeight: rowCol.implicitHeight + Style.space(14)
+    radius: Style.cornerRadius
+    color: picked ? root.accentSoft : (rowMa.containsMouse && actionable ? root.accentGlow : "transparent")
+    border.width: 1
+    border.color: picked ? root.accent : root.cardBorder
+    opacity: actionable ? 1 : 0.6
+
+    Row {
+      id: rowCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(10)
+
+      Rectangle {
+        width: Style.space(18)
+        height: Style.space(18)
+        radius: Style.space(3)
+        anchors.verticalCenter: parent.verticalCenter
+        color: rowRoot.picked ? root.accent : "transparent"
+        border.width: 1
+        border.color: rowRoot.actionable ? root.accent : root.cardBorder
+        Text {
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: rowRoot.picked ? "✓" : ""
+          color: root.bar ? root.bar.background : Commons.Color.background
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
       }
 
-      CategorySection {
-        categoryId: "shortcuts"
-        iconText: "󰌌"
-        title: "Shortcuts"
-        subtitle: "Keyboard shortcuts (hypr/bindings.lua)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "shortcuts")
-        files: Model.filesForCategory(root.diffFiles, "shortcuts")
-        inspectItems: root.inspect ? root.inspect.shortcuts : []
-        extraContent: shortcutsExtraComp
+      Column {
+        width: parent.width - Style.space(28) - stateChip.width - parent.spacing * 2
+        spacing: 2
+        anchors.verticalCenter: parent.verticalCenter
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: String(rowRoot.entry.name || rowRoot.entry.id || "")
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+          wrapMode: Text.WordWrap
+        }
+        Text {
+          visible: text !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: String(rowRoot.entry.detail || "")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 2
+          elide: Text.ElideRight
+        }
+        Text {
+          visible: !!rowRoot.entry.runs_code && !!rowRoot.entry.can_apply
+          width: parent.width
+          textFormat: Text.PlainText
+          text: "Runs code on this machine: apply it only if you trust it."
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
       }
 
-      CategorySection {
-        categoryId: "theme"
-        iconText: "󰏘"
-        title: "Theme"
-        subtitle: "Selected theme & custom theme styles (omarchy/theme.name)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "theme")
-        files: Model.filesForCategory(root.diffFiles, "theme")
+      Rectangle {
+        id: stateChip
+        anchors.verticalCenter: parent.verticalCenter
+        width: chipText.implicitWidth + Style.space(12)
+        height: chipText.implicitHeight + Style.space(6)
+        radius: height / 2
+        color: rowRoot.entryState === "conflict" ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.18)
+          : (rowRoot.entryState === "same" ? root.cardBg : root.accentSoft)
+        Text {
+          id: chipText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: Model.catalogueStateShort(rowRoot.entryState)
+          color: rowRoot.entryState === "conflict" ? root.urgent : (rowRoot.entryState === "same" ? root.dim : root.accent)
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
       }
+    }
 
-      CategorySection {
-        categoryId: "plugins"
-        iconText: "󰐱"
-        title: "Plugins & Bar"
-        subtitle: "Shell plugins, widgets & bar layout (plugins/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "plugins")
-        files: Model.filesForCategory(root.diffFiles, "plugins")
-        inspectItems: root.inspect ? root.inspect.plugins : []
-        extraContent: pluginsExtraComp
-      }
-
-      CategorySection {
-        categoryId: "apps"
-        iconText: "󰏖"
-        title: "Applications"
-        subtitle: "Arch, AUR, and Flatpak application profile (packages/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "apps")
-        files: Model.filesForCategory(root.diffFiles, "apps")
-      }
-
-      CategorySection {
-        categoryId: "displays"
-        iconText: "󰍹"
-        title: "Displays & Monitors"
-        subtitle: "Display layout & monitor rules (hypr/monitors.lua)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "displays")
-        files: Model.filesForCategory(root.diffFiles, "displays")
-      }
-
-      CategorySection {
-        categoryId: "hyprland"
-        iconText: "󰒓"
-        title: "Hyprland Configs"
-        subtitle: "Gaps, animations, window rules, input, autostart (hypr/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "hyprland")
-        files: Model.filesForCategory(root.diffFiles, "hyprland")
-      }
-
-      CategorySection {
-        categoryId: "shell"
-        iconText: "󰘿"
-        title: "Shell & Bar"
-        subtitle: "Bar layout, widgets, and idle settings (omarchy/shell.json)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "shell")
-        files: Model.filesForCategory(root.diffFiles, "shell")
-      }
-
-      CategorySection {
-        categoryId: "terminals"
-        iconText: "󰞷"
-        title: "Terminals"
-        subtitle: "Alacritty, Foot, Ghostty, and Kitty configs (terminals/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "terminals")
-        files: Model.filesForCategory(root.diffFiles, "terminals")
-      }
-
-      CategorySection {
-        categoryId: "hooks"
-        iconText: "󰓢"
-        title: "Hooks"
-        subtitle: "Event automation scripts (omarchy/hooks/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "hooks")
-        files: Model.filesForCategory(root.diffFiles, "hooks")
-        inspectItems: root.inspect ? root.inspect.hooks : []
-        extraContent: hooksExtraComp
-      }
-
-      CategorySection {
-        categoryId: "scripts"
-        iconText: "󰲋"
-        title: "Helper Scripts"
-        subtitle: "Custom scripts in ~/.local/bin/ (bin/)"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "scripts")
-        files: Model.filesForCategory(root.diffFiles, "scripts")
-        inspectItems: root.inspect ? root.inspect.bins : []
-        extraContent: binsExtraComp
-      }
-
-      CategorySection {
-        categoryId: "other"
-        iconText: "󰉋"
-        title: "Other Configs"
-        subtitle: "Additional tracked configuration files"
-        changeItems: Model.itemsForCategory(root.allReviewItems, "other")
-        files: Model.filesForCategory(root.diffFiles, "other")
-      }
+    MouseArea {
+      id: rowMa
+      anchors.fill: parent
+      hoverEnabled: true
+      enabled: rowRoot.actionable
+      cursorShape: rowRoot.actionable ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: root.toggleCatalogue(String(rowRoot.entry.id || ""))
     }
   }
 
@@ -2362,802 +2201,6 @@ Panel {
         font.pixelSize: Style.font.caption
         wrapMode: Text.WordWrap
       }
-    }
-  }
-
-  component CategorySection: Column {
-    id: catRoot
-    property string categoryId: ""
-    property string iconText: "󰒓"
-    property string title: ""
-    property string subtitle: ""
-    property var changeItems: []
-    property var files: []
-    property var inspectItems: []
-    property bool expanded: false
-    property Component extraContent: null
-
-    readonly property int totalCount: changeItems.length + files.length + (inspectItems ? inspectItems.length : 0)
-    width: parent ? parent.width : 100
-    spacing: Style.space(8)
-    visible: totalCount > 0
-
-    Rectangle {
-      width: parent.width
-      implicitHeight: catHeaderInner.implicitHeight + Style.space(14)
-      radius: Style.cornerRadius
-      color: catHeaderMa.containsMouse || catRoot.expanded
-        ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12)
-        : root.cardBg
-      border.width: catRoot.expanded ? 2 : 1
-      border.color: catRoot.expanded ? root.accent : root.cardBorder
-
-      Row {
-        id: catHeaderInner
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        spacing: Style.space(10)
-
-        Text {
-          textFormat: Text.PlainText
-          text: catRoot.expanded ? "▼" : "▶"
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          font.bold: true
-          anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(16)
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          text: catRoot.iconText
-          color: root.accent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodyLarge
-          anchors.verticalCenter: parent.verticalCenter
-        }
-
-        Column {
-          width: parent.width - Style.space(16) - Style.space(24) - catCountCol.width - parent.spacing * 3
-          spacing: 2
-          anchors.verticalCenter: parent.verticalCenter
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: catRoot.title
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            font.bold: true
-            elide: Text.ElideRight
-          }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: {
-              var bits = []
-              if (catRoot.subtitle) bits.push(catRoot.subtitle)
-              if (catRoot.changeItems.length > 0)
-                bits.push(catRoot.changeItems.length + (catRoot.changeItems.length === 1 ? " change" : " changes"))
-              else
-                bits.push("In sync")
-              bits.push(catRoot.expanded ? "press to hide" : "press to expand")
-              return bits.join(" · ")
-            }
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        Column {
-          id: catCountCol
-          spacing: 0
-          anchors.verticalCenter: parent.verticalCenter
-          Text {
-            textFormat: Text.PlainText
-            text: catRoot.changeItems.length > 0 ? (String(catRoot.changeItems.length) + " 󰦓") : String(catRoot.totalCount)
-            color: catRoot.changeItems.length > 0 ? root.accent : root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            font.bold: true
-            horizontalAlignment: Text.AlignRight
-            anchors.right: parent.right
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: catRoot.changeItems.length > 0 ? (catRoot.changeItems.length === 1 ? "change" : "changes") : (catRoot.totalCount === 1 ? "item" : "items")
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            horizontalAlignment: Text.AlignRight
-            anchors.right: parent.right
-          }
-        }
-      }
-
-      MouseArea {
-        id: catHeaderMa
-        anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        hoverEnabled: true
-        onClicked: catRoot.expanded = !catRoot.expanded
-      }
-    }
-
-    Column {
-      visible: catRoot.expanded
-      width: parent.width
-      spacing: Style.space(8)
-
-      // Pending changes section if any
-      Column {
-        visible: catRoot.changeItems.length > 0
-        width: parent.width
-        spacing: Style.space(6)
-        PanelSectionHeader { text: "PENDING CHANGES (" + catRoot.changeItems.length + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-        Repeater {
-          model: catRoot.changeItems
-          Rectangle {
-            id: catRowBox
-            required property var modelData
-            required property int index
-
-            readonly property string rowKind: String(modelData.kind || "f")
-            readonly property string rowId: String(modelData.itemId || "")
-            readonly property string rowLabel: String(modelData.label || "")
-            readonly property string rowSummary: String(modelData.summary || "")
-            readonly property bool rowBoth: !!modelData.both
-            readonly property bool included: !!(root.picks[root.pickId(rowKind, rowId)])
-            readonly property string bothKey: rowKind === "f" ? rowId : (rowKind + ":" + rowId)
-            readonly property string typeLabel: String(modelData.typeLabel || "")
-
-            width: catRoot.width
-            implicitHeight: catRowInner.implicitHeight + Style.space(16)
-            radius: Style.cornerRadius
-            color: included ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12) : root.cardBg
-            border.width: 2
-            border.color: included ? root.accent : root.foreground
-
-            Row {
-              id: catRowInner
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(10)
-              anchors.rightMargin: Style.space(10)
-              spacing: Style.space(10)
-
-              Rectangle {
-                width: 28
-                height: 28
-                radius: 4
-                anchors.verticalCenter: parent.verticalCenter
-                color: catRowBox.included ? root.accent : Color.background
-                border.width: 2
-                border.color: root.foreground
-
-                Text {
-                  textFormat: Text.PlainText
-                  anchors.centerIn: parent
-                  text: catRowBox.included ? "✓" : ""
-                  color: Color.background
-                  font.family: root.fontFamily
-                  font.pixelSize: 18
-                  font.bold: true
-                }
-
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.togglePick(catRowBox.rowKind, catRowBox.rowId)
-                }
-              }
-
-              Column {
-                width: parent.width - 28 - catIncludeBtn.width - catHideBtn.width - (catRowBox.rowBoth ? 168 : 0) - parent.spacing * (catRowBox.rowBoth ? 4 : 3)
-                spacing: 2
-                anchors.verticalCenter: parent.verticalCenter
-
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: (catRowBox.typeLabel ? catRowBox.typeLabel + "  ·  " : "") + catRowBox.rowLabel
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  font.bold: true
-                  wrapMode: Text.WordWrap
-                }
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: {
-                    var st = Model.fileStatusLabel(catRowBox.modelData.status, catRowBox.modelData.removal)
-                    var sum = catRowBox.rowSummary
-                    var verb = catRowBox.modelData.removal ? " · will delete" : " · will sync"
-                    return Model.statusPrefix(st, sum) + sum + (catRowBox.included ? verb : " · skipped")
-                  }
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  wrapMode: Text.WordWrap
-                }
-
-                Flow {
-                  visible: catRowBox.modelData && catRowBox.modelData.changes && catRowBox.modelData.changes.length > 0
-                  width: parent.width
-                  spacing: Style.space(4)
-                  Repeater {
-                    model: (catRowBox.modelData && catRowBox.modelData.changes) ? catRowBox.modelData.changes : []
-                    Rectangle {
-                      radius: Style.cornerRadius > 0 ? Style.space(4) : 2
-                      color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.15)
-                      border.width: 1
-                      border.color: root.accent
-                      implicitWidth: catChangeText.implicitWidth + Style.space(10)
-                      implicitHeight: catChangeText.implicitHeight + Style.space(4)
-                      Text {
-                        id: catChangeText
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: String(modelData)
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                      }
-                    }
-                  }
-                }
-              }
-
-              Row {
-                visible: catRowBox.rowBoth
-                spacing: Style.space(4)
-                anchors.verticalCenter: parent.verticalCenter
-                Button {
-                  text: "Keep local"
-                  fontSize: Style.font.caption
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  selected: root.bothPicks[catRowBox.bothKey] === "local"
-                  bordered: true
-                  onClicked: root.selectSide(catRowBox.rowKind, catRowBox.rowId, "local")
-                }
-                Button {
-                  text: "Take repo"
-                  fontSize: Style.font.caption
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  selected: root.bothPicks[catRowBox.bothKey] === "repo"
-                  bordered: true
-                  onClicked: root.selectSide(catRowBox.rowKind, catRowBox.rowId, "repo")
-                }
-              }
-
-              Button {
-                id: catIncludeBtn
-                text: catRowBox.included ? "Included" : "Skip"
-                selected: catRowBox.included
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
-                onClicked: root.togglePick(catRowBox.rowKind, catRowBox.rowId)
-              }
-
-              Button {
-                id: catHideBtn
-                text: "Hide"
-                iconText: "󰈉"
-                tooltipText: "Hide this change so it doesn't bother you"
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
-                enabled: !root.busy
-                onClicked: root.hideItem(catRowBox.rowKind, catRowBox.rowId)
-              }
-            }
-
-            MouseArea {
-              z: -1
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.togglePick(catRowBox.rowKind, catRowBox.rowId)
-            }
-          }
-        }
-      }
-
-      // Tracked files & settings
-      Loader {
-        visible: catRoot.extraContent !== null
-        width: parent.width
-        sourceComponent: catRoot.extraContent
-      }
-
-      Column {
-        visible: catRoot.extraContent === null && catRoot.files.length > 0
-        width: parent.width
-        spacing: Style.space(6)
-        PanelSectionHeader { text: "TRACKED FILES (" + catRoot.files.length + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
-        Repeater {
-          model: catRoot.files
-          FileRow {
-            required property var modelData
-            width: parent.width
-            pathLabel: modelData.path
-            localPath: modelData.local_path || ""
-            repoPath: modelData.repo_path || ""
-            summary: modelData.summary
-            statusLabel: Model.fileStatusLabel(modelData.status, modelData.removal) + (modelData.portable ? "" : " · Machine-specific")
-          }
-        }
-      }
-    }
-  }
-
-  component ChangeSection: Column {
-    id: sectionRoot
-    property string title: ""
-    property string subtitle: ""
-    property var files: []
-    property bool both: false
-    property bool mixed: false
-    property string kind: "f"
-    property string idField: "path"
-    property string labelField: "path"
-    property string summaryField: "summary"
-    property bool expanded: false
-    readonly property int includedCount: {
-      var _ = root.picks
-      return Model.pickedInItems(sectionRoot.mixed ? files : [], root.picks)
-    }
-    width: parent ? parent.width : 100
-    spacing: Style.space(8)
-    visible: files && files.length > 0
-
-    Rectangle {
-      width: parent.width
-      implicitHeight: headerInner.implicitHeight + Style.space(14)
-      radius: Style.cornerRadius
-      color: headerMa.containsMouse || sectionRoot.expanded
-        ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12)
-        : root.cardBg
-      border.width: sectionRoot.expanded ? 2 : 1
-      border.color: sectionRoot.expanded ? root.accent : root.cardBorder
-
-      Row {
-        id: headerInner
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        spacing: Style.space(10)
-
-        Text {
-          textFormat: Text.PlainText
-          text: sectionRoot.expanded ? "▼" : "▶"
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          font.bold: true
-          anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(16)
-        }
-
-        Column {
-          width: parent.width - Style.space(16) - countCol.width - parent.spacing * 2
-          spacing: 2
-          anchors.verticalCenter: parent.verticalCenter
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: sectionRoot.title
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            font.bold: true
-            elide: Text.ElideRight
-          }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: {
-              var bits = []
-              if (sectionRoot.subtitle) bits.push(sectionRoot.subtitle)
-              if (sectionRoot.mixed)
-                bits.push(sectionRoot.includedCount + " included")
-              bits.push(sectionRoot.expanded ? "press to hide" : "press to expand")
-              return bits.join(" · ")
-            }
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        Column {
-          id: countCol
-          spacing: 0
-          anchors.verticalCenter: parent.verticalCenter
-          Text {
-            textFormat: Text.PlainText
-            text: String(sectionRoot.files ? sectionRoot.files.length : 0)
-            color: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            font.bold: true
-            horizontalAlignment: Text.AlignRight
-            anchors.right: parent.right
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: (sectionRoot.files && sectionRoot.files.length === 1) ? "item" : "items"
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            horizontalAlignment: Text.AlignRight
-            anchors.right: parent.right
-          }
-        }
-      }
-
-      MouseArea {
-        id: headerMa
-        anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        hoverEnabled: true
-        onClicked: sectionRoot.expanded = !sectionRoot.expanded
-      }
-    }
-
-    Repeater {
-      model: sectionRoot.expanded ? files : []
-
-      Rectangle {
-        id: rowBox
-        required property var modelData
-        required property int index
-
-        readonly property string rowKind: sectionRoot.mixed ? String(modelData.kind || sectionRoot.kind) : sectionRoot.kind
-        readonly property string rowId: sectionRoot.mixed ? String(modelData.itemId || "") : String(modelData[sectionRoot.idField] || "")
-        readonly property string rowLabel: sectionRoot.mixed ? String(modelData.label || "") : String(modelData[sectionRoot.labelField] || "")
-        readonly property string rowSummary: {
-          if (sectionRoot.mixed) return String(modelData.summary || "")
-          var sum = String(modelData[sectionRoot.summaryField] || "")
-          if (sectionRoot.kind === "p")
-            sum = sum + " · " + String(modelData.changed_count || 0) + " files"
-          return sum
-        }
-        readonly property bool rowBoth: sectionRoot.mixed ? !!modelData.both : sectionRoot.both
-        readonly property bool included: !!(root.picks[root.pickId(rowKind, rowId)])
-        readonly property string bothKey: rowKind === "f" ? rowId : (rowKind + ":" + rowId)
-        readonly property string typeLabel: sectionRoot.mixed ? String(modelData.typeLabel || "") : ""
-
-        width: sectionRoot.width
-        implicitHeight: rowInner.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
-        color: included ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12) : root.cardBg
-        border.width: 2
-        border.color: included ? root.accent : root.foreground
-
-        Row {
-          id: rowInner
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(10)
-
-          Rectangle {
-            width: 28
-            height: 28
-            radius: 4
-            anchors.verticalCenter: parent.verticalCenter
-            color: rowBox.included ? root.accent : Color.background
-            border.width: 2
-            border.color: root.foreground
-
-            Text {
-              textFormat: Text.PlainText
-              anchors.centerIn: parent
-              text: rowBox.included ? "✓" : ""
-              color: Color.background
-              font.family: root.fontFamily
-              font.pixelSize: 18
-              font.bold: true
-            }
-
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.togglePick(rowBox.rowKind, rowBox.rowId)
-            }
-          }
-
-          Column {
-            width: parent.width - 28 - includeBtn.width - hideBtn.width - (rowBox.rowBoth ? 168 : 0) - parent.spacing * (rowBox.rowBoth ? 4 : 3)
-            spacing: 2
-            anchors.verticalCenter: parent.verticalCenter
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: (rowBox.typeLabel ? rowBox.typeLabel + "  ·  " : "") + rowBox.rowLabel
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              font.bold: true
-              wrapMode: Text.WordWrap
-            }
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: {
-                var st = Model.fileStatusLabel(rowBox.modelData.status, rowBox.modelData.removal)
-                var sum = rowBox.rowSummary
-                var verb = rowBox.modelData.removal ? " · will delete" : " · will sync"
-                return Model.statusPrefix(st, sum) + sum + (rowBox.included ? verb : " · skipped")
-              }
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Flow {
-              visible: rowBox.modelData && rowBox.modelData.changes && rowBox.modelData.changes.length > 0
-              width: parent.width
-              spacing: Style.space(4)
-              Repeater {
-                model: (rowBox.modelData && rowBox.modelData.changes) ? rowBox.modelData.changes : []
-                Rectangle {
-                  radius: Style.cornerRadius > 0 ? Style.space(4) : 2
-                  color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.15)
-                  border.width: 1
-                  border.color: root.accent
-                  implicitWidth: changeText.implicitWidth + Style.space(10)
-                  implicitHeight: changeText.implicitHeight + Style.space(4)
-                  Text {
-                    id: changeText
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: String(modelData)
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
-                }
-              }
-            }
-          }
-
-          Row {
-            visible: rowBox.rowBoth
-            spacing: Style.space(4)
-            anchors.verticalCenter: parent.verticalCenter
-            Button {
-              text: "Keep local"
-              fontSize: Style.font.caption
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              selected: root.bothPicks[rowBox.bothKey] === "local"
-              bordered: true
-              onClicked: root.selectSide(rowBox.rowKind, rowBox.rowId, "local")
-            }
-            Button {
-              text: "Take repo"
-              fontSize: Style.font.caption
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              selected: root.bothPicks[rowBox.bothKey] === "repo"
-              bordered: true
-              onClicked: root.selectSide(rowBox.rowKind, rowBox.rowId, "repo")
-            }
-          }
-
-          Button {
-            id: includeBtn
-            text: rowBox.included ? "Included" : "Skip"
-            selected: rowBox.included
-            bordered: true
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            anchors.verticalCenter: parent.verticalCenter
-            onClicked: root.togglePick(rowBox.rowKind, rowBox.rowId)
-          }
-
-          Button {
-            id: hideBtn
-            text: "Hide"
-            iconText: "󰈉"
-            tooltipText: "Hide this change so it doesn't bother you"
-            bordered: true
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            anchors.verticalCenter: parent.verticalCenter
-            enabled: !root.busy
-            onClicked: root.hideItem(rowBox.rowKind, rowBox.rowId)
-          }
-        }
-
-        MouseArea {
-          z: -1
-          anchors.fill: parent
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.togglePick(rowBox.rowKind, rowBox.rowId)
-        }
-      }
-    }
-  }
-
-  component PickRow: Rectangle {
-    id: pickRoot
-    property string kind: "f"
-    property string itemId: ""
-    property string pathLabel: ""
-    property string summary: ""
-    property string statusLabel: ""
-    property bool both: false
-    readonly property bool checked: root.isPicked(kind, itemId)
-    readonly property string bothKey: kind === "f" ? itemId : (kind + ":" + itemId)
-    readonly property string direction: {
-      var s = String(statusLabel || "").toLowerCase()
-      if (s.indexOf("incoming") !== -1 || s === "new in repo") return "in"
-      if (s.indexOf("local") !== -1 || s.indexOf("this machine") !== -1) return "out"
-      if (s.indexOf("both") !== -1) return "both"
-      return ""
-    }
-
-    width: parent ? parent.width : 100
-    implicitHeight: innerCol.implicitHeight + Style.space(14)
-    radius: Style.cornerRadius
-    color: checked ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.10) : root.cardBg
-    border.width: 1
-    border.color: checked ? root.accent : root.cardBorder
-
-    Column {
-      id: innerCol
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.top: parent.top
-      anchors.leftMargin: Style.space(10)
-      anchors.rightMargin: Style.space(10)
-      anchors.topMargin: Style.space(8)
-      spacing: Style.space(8)
-
-      Row {
-        width: parent.width
-        spacing: Style.space(10)
-
-        // Visible checkbox: 22px square, strong border, label beside it.
-        Item {
-          width: Style.space(22)
-          height: Style.space(22)
-          anchors.verticalCenter: parent.verticalCenter
-
-          Rectangle {
-            anchors.fill: parent
-            radius: 4
-            color: pickRoot.checked ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
-            border.width: 2
-            border.color: pickRoot.checked ? root.accent : root.foreground
-          }
-          Text {
-            textFormat: Text.PlainText
-            anchors.centerIn: parent
-            text: pickRoot.checked ? "✓" : ""
-            color: Color.background
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.togglePick(pickRoot.kind, pickRoot.itemId)
-          }
-        }
-
-        Column {
-          width: parent.width - Style.space(22) - Style.space(10) - includeSwitch.width - Style.space(10)
-          spacing: 2
-          anchors.verticalCenter: parent.verticalCenter
-
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: pickRoot.pathLabel
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
-            wrapMode: Text.WordWrap
-          }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: {
-              var bits = []
-              if (pickRoot.statusLabel) bits.push(pickRoot.statusLabel)
-              if (pickRoot.summary) bits.push(pickRoot.summary)
-              bits.push(pickRoot.checked ? "will sync" : "skipped")
-              return bits.join(" · ")
-            }
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        Column {
-          id: includeSwitch
-          spacing: 2
-          anchors.verticalCenter: parent.verticalCenter
-          Text {
-            textFormat: Text.PlainText
-            text: pickRoot.checked ? "Include" : "Skip"
-            color: pickRoot.checked ? root.accent : root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            anchors.horizontalCenter: parent.horizontalCenter
-          }
-          ToggleSwitch {
-            checked: pickRoot.checked
-            foreground: root.foreground
-            accent: root.accent
-            onToggled: root.togglePick(pickRoot.kind, pickRoot.itemId)
-          }
-        }
-      }
-
-      Row {
-        visible: pickRoot.both
-        spacing: Style.space(6)
-        Button {
-          text: "Keep local"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          selected: root.bothPicks[pickRoot.bothKey] === "local"
-          bordered: true
-          onClicked: root.selectSide(pickRoot.kind, pickRoot.itemId, "local")
-        }
-        Button {
-          text: "Take repo"
-          fontSize: Style.font.caption
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          selected: root.bothPicks[pickRoot.bothKey] === "repo"
-          bordered: true
-          onClicked: root.selectSide(pickRoot.kind, pickRoot.itemId, "repo")
-        }
-      }
-    }
-
-    MouseArea {
-      z: -1
-      anchors.fill: parent
-      cursorShape: Qt.PointingHandCursor
-      onClicked: root.togglePick(pickRoot.kind, pickRoot.itemId)
     }
   }
 

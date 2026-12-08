@@ -2,7 +2,7 @@
 
 This walkthrough takes you from a fresh Omarchy machine to a **private** GitHub repo that holds your desktop config — shortcuts, bar layout, plugins, hooks, and terminal files — so the next machine can apply the same setup in one click.
 
-You do this **once**. After that, the tray icon is Apply / Publish.
+You do this **once**. After that, the tray icon is Receive / Send.
 
 ---
 
@@ -94,23 +94,21 @@ omarchy-shell shell rescanPlugins
 4. Paste the URL from Step 1 into the field.
 5. Click **Connect repo**.
 
-The plugin clones the repo, notices it is empty, and **does not apply anything yet**. The Shortcuts, Plugins, and Configs tabs show **this machine** — that is what will be uploaded.
+The plugin clones the repo, notices it is empty, and **does not apply anything yet**. The Choose tab lists **this machine**, item by item: that is what will be uploaded.
 
 If clone fails with an authentication message, go back to Step 2.
 
 ---
 
-## Step 5 — Review, then seed with Publish
+## Step 5 — Review, then seed with Send this machine
 
 This is the last “are you sure?” before your desktop layout lives on GitHub.
 
-- **Shortcuts** — bindings from `hypr/bindings.lua`
-- **Plugins** — everything under `~/.config/omarchy/plugins/` except this plugin itself
-- **Configs** — Hyprland files, `shell.json`, hooks, terminals
+Open **Choose items** and expand the categories: Plugins (everything under `~/.config/omarchy/plugins/` except this plugin itself), Themes (with wallpapers and videos), AI skills and agents, Shortcuts, Hyprland, Shell and bar, Terminals, Applications.
 
-**Display layout** (`hypr/monitors.lua`) stays on this machine. A second machine usually has different screens. Turn on **Include display layout** on the Changes tab only if you mean it.
+**Display layout** (`hypr/monitors.lua`) stays on this machine. A second machine usually has different screens. Tick it in the catalogue only if you mean it.
 
-When it looks right, click **Send this machine**. Confirm. The plugin copies those files into the private repo, commits, and pushes.
+When it looks right, click **Send this machine** on the Sync tab. Confirm. The plugin copies those files into the private repo, commits, and pushes, showing progress as it uploads. When it finishes, the Sync tab lists what was **sent** and what was **left out and why** (for example a video over the 50 MiB per-file limit, or a symbolic link).
 
 Your GitHub repo should now contain `hypr/`, `omarchy/`, `plugins/`, and so on — still **private**.
 
@@ -122,22 +120,26 @@ On the new Omarchy machine:
 
 1. Repeat Step 2 (GitHub auth) and Step 3 (install the plugin).
 2. Click the icon, paste the **same** private repo URL, Connect.
-3. This time the repo is **not** empty. Review incoming shortcuts and plugins.
-4. Click **Apply** (not Publish). A timestamped backup is written under `~/.config/omarchy-backup.*` first.
+   The plugin downloads a slim copy (current files only, not every old wallpaper version) and shows progress.
+3. This time the repo is **not** empty. Click **Choose items** (or press `c`): a catalogue of every plugin, theme, AI skill/agent, changed shortcut, terminal, Hyprland file and application list in the repo, each with its state (New, Update, Same, Changed here, Both changed).
+4. Tick what you want (or **Tick all to apply** on a category), then **Apply ticked to this machine** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Sync tab restores it.
+
+**Receive from repo** takes every safe item at once instead. On a machine that has never synced, it asks before changing anything.
 
 After that, daily life is:
 
-When the badge lights up, **Review Changes** (or press `c`) opens a checklist. You can apply or publish only some shortcuts, only certain plugins, the selected **theme**, or only some config files. Unchecked items stay as they are on that machine.
+When the badge lights up, open the panel: **Receive from repo** brings the repo's updates here (it stops and asks when this machine changed too), **Send this machine** publishes this machine, and **Choose items** applies or sends only some items. Unticked items stay as they are on that machine.
 
-All user themes under `~/.config/omarchy/themes/`, including wallpapers and previews, are included. The selected theme name is included too; applying it runs `omarchy theme set` on the other machine. The README lists the AI Markdown directories and size limits.
+All user themes under `~/.config/omarchy/themes/`, including wallpapers and videos, are included; each theme is its own item. The active theme is an item too; applying it runs `omarchy theme set` on the other machine. The README lists the AI Markdown directories and size limits.
 
 Both machines should use the **same Sync Mesh version** (shown in the Sync tab). Update with `omarchy plugin update lfdm85.omarchy-sync-mesh --yes`, then restart the shell if prompted. Removing the plugin also forgets the linked repo, so a reinstall starts at Connect.
 
 | You did this | Open the icon | Press |
 | --- | --- | --- |
-| Added a shortcut / plugin on this machine | Badge: local changes | **Publish** |
-| Published from the other machine | Badge: incoming updates | **Apply** |
-| Both machines edited the same file | Changes → Both | Keep local or Take repo, then Apply/Publish |
+| Added a shortcut / plugin on this machine | Badge: local changes | **Send this machine** |
+| Published from the other machine | Badge: incoming updates | **Receive from repo** |
+| Want only one theme / plugin / skill | Choose items | Tick it, **Apply ticked** |
+| Both machines edited the same item | Choose → Both changed | Tick it and Apply (repo wins) or Send (this machine wins) |
 
 ---
 
@@ -147,7 +149,7 @@ Both machines should use the **same Sync Mesh version** (shown in the Sync tab).
 The bar will not ask for a password. Run `gh auth login` or fix SSH, then click refresh (right-click the icon, or `r` in the panel).
 
 **The repo was created Public by accident**  
-GitHub → the repo → Settings → Danger Zone → Change repository visibility → Private. Do this before the first Publish if you can.
+GitHub → the repo → Settings → Danger Zone → Change repository visibility → Private. Do this before the first Send if you can.
 
 **Connect says it is not an Omarchy config repo**  
 You pointed at the wrong git URL (this plugin repo, a random project, a non-empty unrelated tree). Create a **new empty private** repo and paste that URL instead.
@@ -160,12 +162,25 @@ Do not put API tokens, `.env` files, or private keys in the synced tree. If a ho
 
 ---
 
+**"... stopped: nothing arrived for 90 seconds"**
+The network stalled. Partial downloads were cleaned up; press **Retry**.
+
+**"... above the storage limit" / "per-operation size limit"**
+Nothing was changed. Press **Raise limit ... and retry** in the error, or pick fewer items at a time. Limits are listed on the Sync tab under Storage; `config_sync.py settings` shows and changes them.
+
+**"Another Sync Mesh operation is still running"**
+A big download or upload is still going (maybe started by the automatic refresh). Wait for it, then press **Retry**.
+
+**Applied something by mistake**
+Press **Undo last apply** on the Sync tab. Files you edited after the apply are kept and listed.
+
 ## Keyboard while you set up
 
 | Key | Action |
 | --- | --- |
 | Enter in the URL field | Connect |
 | `r` | Refresh |
-| `p` | Publish (seed or later updates) |
-| `a` | Apply (second machine) |
+| `c` | Choose items (catalogue) |
+| `a` | Apply the ticked items |
+| `p` | Send the ticked items |
 | `Esc` | Close the panel |
