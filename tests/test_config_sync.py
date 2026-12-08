@@ -2450,12 +2450,14 @@ const e = [
   {{id: 'theme:b', category: 'themes', can_apply: true, state: 'not-picked'}}
 ];
 console.log(JSON.stringify({{counts: ctx.catalogueCounts(e), label: ctx.catalogueStateShort('not-picked'),
-  summary: ctx.categorySummary({{in_repo: 2, to_apply: 2, to_publish: 0, not_picked: 1}}, 0)}}));
+  summary: ctx.categorySummary({{in_repo: 2, to_apply: 2, to_publish: 0, not_picked: 1}}, 0),
+  picked: ctx.categorySummary({{in_repo: 2, to_apply: 1, to_publish: 0, not_picked: 1}}, 0)}}));
 """
         out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out["counts"], {"receive": 1, "send": 0})
         self.assertEqual(out["label"], "Not picked")
-        self.assertEqual(out["summary"], "2 in repo · 1 to apply · 1 not picked")
+        self.assertEqual(out["summary"], "1 to apply")
+        self.assertEqual(out["picked"], "1 not picked")
 
 
 def tree_digest(root: Path, skip: tuple[str, ...] = ("hash-cache.json", ".lock")) -> dict[str, str]:

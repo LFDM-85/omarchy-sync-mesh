@@ -563,17 +563,16 @@ function itemsLine(items, limit) {
 
 // One caption under a category title: only the counts that matter.
 function categorySummary(cat, picked) {
+  // Short meta: what the repo brings, what this machine could send, what is
+  // ticked. Items left out on purpose earlier are not news, so they only
+  // show when nothing else does.
   var parts = []
-  // Items left out on purpose earlier can still be ticked, but they are not
-  // news, so they are counted apart from what the repo brings.
   var notPicked = Number(cat.not_picked || 0)
   var toApply = Number(cat.to_apply || 0) - notPicked
   if (toApply > 0) parts.push(toApply + " to apply")
   if (Number(cat.to_publish || 0) > 0) parts.push(cat.to_publish + " to send")
-  if (notPicked > 0) parts.push(notPicked + " not picked")
-  if (parts.length === 0) parts.push("all the same")
-  parts.unshift(cat.in_repo + " in repo")
   if (Number(picked || 0) > 0) parts.push(picked + " ticked")
+  if (parts.length === 0) parts.push(notPicked > 0 ? notPicked + " not picked" : cat.in_repo + " in repo · all the same")
   return parts.join(" · ")
 }
 

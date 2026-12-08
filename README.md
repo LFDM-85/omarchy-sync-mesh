@@ -27,7 +27,7 @@ it never assumes a repository.
 **On the machine you want to copy (the source):** press **Send this machine**.
 It sends everything portable (Hyprland, shell and bar, terminals, themes with
 their wallpapers and videos, plugins, AI skills and agents, application lists)
-to the repo, commits and uploads it. When it finishes, the Sync tab shows what
+to the repo, commits and uploads it. When it finishes, the Overview tab shows what
 was sent, grouped by kind, and what was **left out and why** (a file over the
 per-file limit, a symbolic link, the display layout, an item you chose to
 ignore, Sync Mesh itself).
@@ -36,8 +36,8 @@ ignore, Sync Mesh itself).
 **Choose items**. The Choose tab is a catalogue of the repo: each plugin, each
 theme (with its size and videos), each AI skill, agent and instruction file,
 each changed shortcut, each terminal, Hyprland file and application list, with
-its state (New, Update, Same, Changed here, Both changed). Tick what you want
-and press **Apply to this machine**. Only the ticked items change; a
+its state (New, Update, Same, Changed here, Both changed, Not picked). Tick what you want
+and press **Apply**. Only the ticked items change; a
 timestamped backup is written first and **Undo last apply** puts everything
 back. Items that run code (plugins, hooks, scripts) are marked so you can
 decide whether to trust them.

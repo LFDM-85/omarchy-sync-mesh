@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -67,46 +68,75 @@ Panel {
   readonly property var catCounts: Model.catalogueCounts(catalogueEntries)
   readonly property bool firstSync: configured && !(status && status.has_baseline)
   readonly property string heroIconText: busy ? "󰑓" : ((alarming || syncState === "error") ? "󱋖" : (configured ? "󰓦" : "󰓨"))
+  // Hero meta: a few words, the way the built-in heroes read (PanelHero
+  // uppercases it).
   readonly property string heroStatus: {
-    if (!configured) return busy ? "Connecting…" : "Not linked"
+    if (!configured) return busy ? "Connecting" : "Not linked"
     if (busy) {
-      var what = progressText || (pendingAction === "connect" ? "Downloading the config repo…" : "Working…")
+      var what = progressText || (pendingAction === "connect" ? "Downloading the repo" : "Working")
       return what + (busySeconds >= 3 ? " · " + busySeconds + " s" : "")
     }
-    var repo = Model.repoName(status.repo_url)
-    if (syncState === "error") return "Could not read " + repo
-    if (syncState === "invalid") return "Not an Omarchy config repo"
-    if (syncState === "conflicts") return "Merge conflicts · " + repo
-    if (syncState === "empty") return "Empty repo · " + repo
-    if (alarming) return "Changed on both sides · " + repo
-    if (syncState === "in-sync") return "In sync · " + repo
+    if (syncState === "error") return "Could not read the repo"
+    if (syncState === "invalid") return "Not a config repo"
+    if (syncState === "conflicts") return "Merge conflicts"
+    if (syncState === "empty") return "Empty repo"
+    if (alarming) return "Changed on both sides"
+    if (syncState === "in-sync") return "In sync"
     var parts = []
     if (catCounts.receive > 0) parts.push(catCounts.receive + " to receive")
     if (catCounts.send > 0) parts.push(catCounts.send + " to send")
-    return (parts.length ? parts.join(" · ") : "In sync") + " · " + repo
+    return parts.length ? parts.join(" · ") : "In sync"
+  }
+  // After an apply or send the report below lists what moved, so the line
+  // under the hero only adds what the report does not.
+  function reportLine(r) {
+    if (r && r.direction === "apply" && Number(r.files || 0) > 0) return "Backup made. Undo last apply puts it back."
+    return ""
   }
   // The panel offers Raise limit as a button, so the terminal hint that the
   // same message carries for CLI users is left out here.
   readonly property string errorShown: {
     var e = String(lastError || "")
+    // Size limits get one short line; the Limits row and Raise limit carry the rest.
+    if (lastFailure && lastFailure.limit === "max_clone_mib") return "The repo is over the storage limit, so nothing was read."
+    if (lastFailure && lastFailure.limit === "max_operation_mib") return "Stopped at the size limit for one sync. Pick fewer items or raise it."
     var cut = e.indexOf(" Press Raise limit")
     return (cut > 0 && lastFailure && lastFailure.suggested_mib) ? e.substring(0, cut) : e
   }
+  // One short line under the hero. The CLI's status.sync_reason has the long
+  // form with file names; the panel keeps to the gist.
   readonly property string summaryText: {
-    if (busy) return "Working. You can close the panel; the result shows here."
+    if (busy) return "You can close the panel; the result shows here."
+    var st = status || {}
     if (syncState === "error") return "Nothing on this machine was changed."
-    if (syncState === "invalid") return "This repo holds no Omarchy config. Check the remote under Repo."
+    if (syncState === "invalid") return "No Omarchy config in this repo. Check the remote below."
     if (syncState === "conflicts") return "Git could not merge. Pick a side for each file in Choose."
-    if (syncState === "empty") return "The repo is empty. Send this machine to seed it."
-    if (firstSync) return "New machine: choose what to apply. Nothing changes until you confirm."
-    // The backend says in one sentence why the state is what it is (for
-    // example items left out on purpose, or files newer in the repo while
-    // the commits match), so the label never contradicts ahead/behind.
-    var why = String((status && status.sync_reason) || "")
-    if (why && syncState === reportedSyncState) return why
-    if (alarming) return "This machine and the repo both changed. Decide item by item in Choose."
-    if (catCounts.receive + catCounts.send > 0) return "Choose items to pick, or take or send everything at once."
-    return "This machine matches the repo."
+    if (syncState === "empty") return "Send this machine to seed it."
+    if (firstSync) return "New machine. Choose what to apply; nothing changes until you confirm."
+    if (alarming) return "Both sides changed. Decide item by item in Choose."
+    var notPicked = Number(st.not_picked || 0)
+    var picked = notPicked > 0 ? " " + notPicked + " more in the repo, not picked here." : ""
+    if (syncState === "remote-ahead") {
+      if (Number(st.behind || 0) > 0) return "Origin has " + st.behind + (Number(st.behind) === 1 ? " new commit." : " new commits.")
+      // The hero carries the count; this line says where it comes from.
+      return "Updates since your last sync." + picked
+    }
+    if (syncState === "local-ahead") {
+      if (Number(st.ahead || 0) > 0) return st.ahead + (Number(st.ahead) === 1 ? " commit" : " commits") + " not pushed yet."
+      var l = Number(st.local_changes || 0)
+      return (l > 0 ? l + (l === 1 ? " change" : " changes") + " here to send." : "Changes here to send.") + picked
+    }
+    if (syncState === "ready") {
+      var d = Number(st.unknown_differs || 0)
+      return (d > 0 ? d + (d === 1 ? " file differs" : " files differ") + " with no earlier sync." : "Pick a side in Choose.") + picked
+    }
+    return "Matches the repo" + (st.head ? " at " + st.head : "") + "." + picked
+  }
+  // The one emphasised action on the overview.
+  readonly property string primaryAction: {
+    if (syncState === "empty" || syncState === "local-ahead") return "send"
+    if (syncState === "remote-ahead" && !firstSync) return "receive"
+    return "choose"
   }
 
   readonly property bool configured: !!(status && status.configured)
@@ -130,8 +160,8 @@ Panel {
   readonly property bool pending: syncState === "ready" || syncState === "empty" || syncState === "remote-ahead" || syncState === "local-ahead" || alarming
   readonly property color stateColor: alarming ? urgent : (pending ? accent : foreground)
   readonly property var tabs: [
-    { name: "Sync", icon: "󰑐" },
-    { name: "Choose", icon: "󰦓" }
+    { name: "Overview", icon: "󰋼" },
+    { name: "Choose", icon: "󰄲" }
   ]
   readonly property var allReviewItems: incomingItems.concat(outgoingItems).concat(bothItems)
   // Deletions are opt-in, so they are only ever a surprise if the confirm step stays silent.
@@ -702,36 +732,32 @@ Panel {
     run(lastArgs, lastStdinData)
   }
 
+  // ConfirmDialog shows one message at title size, so each stays short; the
+  // details live in the result report after the action.
   function confirmText() {
     var k = confirmKind
-    var sel, list
+    var sel
     if (k === "apply-items" || k === "publish-items") {
       sel = k === "apply-items" ? applySelection : publishSelection
-      list = sel.names.slice(0, 8).join(", ") + (sel.names.length > 8 ? ", and " + (sel.names.length - 8) + " more" : "")
-      if (k === "apply-items")
-        return "Apply " + sel.count + " item" + (sel.count === 1 ? "" : "s") + " (" + Model.formatBytes(sel.bytes) + ") to this machine: " + list
-          + ". Nothing else changes. A timestamped backup is written first, and Undo last apply puts it all back."
-      return "Send " + sel.count + " item" + (sel.count === 1 ? "" : "s") + " (" + Model.formatBytes(sel.bytes) + ") from this machine to the repo, commit and upload: " + list + "."
+      var what = sel.count + (sel.count === 1 ? " item" : " items") + " (" + Model.formatBytes(sel.bytes) + ")"
+      var msg = k === "apply-items"
+        ? "Apply " + what + "? A backup is made first."
+        : "Send " + what + " to the repo?"
+      var warn = confirmWarning()
+      return warn ? msg + "\n\n" + warn : msg
     }
-    if (k === "receive-all")
-      return "First sync on this machine: take every safe item from the repo (configs, themes, shortcuts, AI instructions)? Local copies are overwritten after a backup, and Undo last apply restores them. Plugins, hooks and scripts that run code are included only if they changed in the repo; to choose item by item, cancel and open Choose."
-    if (k === "undo")
-      return "Undo the last apply? Files it overwrote get their old content back and files it created are removed (unless you edited them since)."
-    if (k === "publish")
-      return syncState === "empty"
-        ? "Seed this private GitHub repo with the checked items from this machine, then push? Keep the repo private so shortcuts, hooks, and scripts are not public."
-        : "Copy the checked local shortcuts, plugins, and files into the repo, commit, and push?"
-    if (k === "apply")
-      return "Apply the checked incoming shortcuts, plugins, and files onto this machine? A timestamped backup is written first."
-    if (k === "switch-repo")
-      return "Point this machine at a different git repo? Local files are not deleted. The new repo is cloned and checked before anything is applied."
-    if (k === "resync-repo")
-      return "Make this machine match the git repo? Incoming plugins, shortcuts, theme, and configs overwrite local copies. A timestamped backup is written first. Extra files that exist only on this machine are left in place."
-    if (k === "resync-local")
-      return "Send every portable item from this machine (Hyprland, shell and bar, terminals, themes with wallpapers, plugins, AI skills and agents, app lists) to the repo, commit and upload? Afterwards you get a list of what was sent and what was left out and why."
-    if (k === "install-apps")
-      return "Open a terminal and install the applications listed in this sync profile? Your package manager may ask for your password."
-    return "Unlink the config repo on this machine? Local files are left as they are."
+    if (k === "receive-all") return "Take every safe item from the repo? A backup is made first."
+    if (k === "undo") return "Undo the last apply? Its backup is put back."
+    if (k === "publish") return syncState === "empty" ? "Seed the repo from this machine?" : "Send the ticked changes to the repo?"
+    if (k === "apply") {
+      var w = confirmWarning()
+      return "Apply the ticked changes here? A backup is made first." + (w ? "\n\n" + w : "")
+    }
+    if (k === "switch-repo") return "Use a different repo? Local files are kept."
+    if (k === "resync-repo") return "Make this machine match the repo? A backup is made first."
+    if (k === "resync-local") return "Send everything portable to the repo?"
+    if (k === "install-apps") return "Install this profile's apps in a terminal?"
+    return "Unlink the repo? Local files are kept."
   }
 
   function confirmWarning() {
@@ -739,18 +765,17 @@ Panel {
     if (k === "apply-items") {
       var w = []
       if (applySelection.codeNames.length > 0)
-        w.push("These run code on this machine: " + applySelection.codeNames.join(", ") + ".")
+        w.push("Runs code: " + applySelection.codeNames.slice(0, 3).join(", ") + (applySelection.codeNames.length > 3 ? "…" : ""))
       if (applySelection.nothing.length > 0)
-        w.push("Already the same here, skipped: " + applySelection.nothing.slice(0, 5).join(", ") + (applySelection.nothing.length > 5 ? "…" : "") + ".")
+        w.push(applySelection.nothing.length + " already the same, skipped")
       return w.join("\n")
     }
     if (k === "publish-items" && publishSelection.nothing.length > 0)
-      return "Not on this machine or already in the repo, skipped: " + publishSelection.nothing.slice(0, 5).join(", ") + (publishSelection.nothing.length > 5 ? "…" : "") + "."
+      return publishSelection.nothing.length + " not on this machine or already sent, skipped"
     if (k === "apply" || k === "publish") {
       var names = root.selectedRemovals(k)
       if (names.length === 0) return ""
-      var where = k === "apply" ? "deleted from this machine" : "deleted from the repo"
-      return names.length + (names.length === 1 ? " item" : " items") + " will be " + where + ":\n" + names.slice(0, 8).join(", ") + (names.length > 8 ? ", and " + (names.length - 8) + " more" : "")
+      return "Deletes " + names.length + (names.length === 1 ? " item" : " items") + (k === "apply" ? " here" : " from the repo")
     }
     return ""
   }
@@ -758,14 +783,14 @@ Panel {
   function confirmButtonText() {
     switch (confirmKind) {
       case "disconnect": return "Unlink"
-      case "switch-repo": return "Switch repo"
-      case "resync-repo": return "Take repo"
-      case "resync-local": return "Send everything"
-      case "install-apps": return "Install apps"
-      case "publish": return syncState === "empty" ? "Seed & push" : "Publish"
+      case "switch-repo": return "Switch"
+      case "resync-repo": return "Match"
+      case "resync-local": return "Send all"
+      case "install-apps": return "Install"
+      case "publish": return syncState === "empty" ? "Seed" : "Send"
       case "publish-items": return "Send"
       case "apply-items": return "Apply"
-      case "receive-all": return "Take every safe item"
+      case "receive-all": return "Take all"
       case "undo": return "Undo"
       default: return "Apply"
     }
@@ -943,7 +968,7 @@ Panel {
       }
       return
     }
-    lastMessage = String(data.message || "")
+    lastMessage = data.report ? reportLine(data.report) : String(data.message || "")
     if (data.connected)
       editingRepo = false
     if (data.status || data.configured === false || data.disconnected)
@@ -1027,28 +1052,25 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰑐"
-    tooltipText: configured
-      ? ("Sync Mesh — click to review, right-click to refresh and apply")
-      : "Sync Mesh — link your plugin and config repository"
+    text: "󰓦"
+    tooltipText: configured ? "Sync Mesh · right-click to refresh" : "Sync Mesh · link a config repo"
     onPressed: function(b) {
       if (b === Qt.RightButton) root.refreshAndApply()
       else root.toggle()
     }
   }
 
+  // Something to look at: the bar icon carries a small dot, as Tailscale's does.
   Rectangle {
     visible: root.pending && !root.opened
-    width: 7
-    height: 7
-    radius: 4
-    color: root.stateColor
-    border.width: 1
-    border.color: root.bar ? root.bar.background : Commons.Color.background
+    width: 6
+    height: 6
+    radius: 3
+    color: root.alarming ? root.urgent : root.foreground
     anchors.right: parent.right
     anchors.top: parent.top
-    anchors.rightMargin: 1
-    anchors.topMargin: 3
+    anchors.rightMargin: 2
+    anchors.topMargin: 4
   }
 
   KeyboardPanel {
@@ -1058,29 +1080,44 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(560))
-    // Fit the panel to its active content. KeyboardPanel caps this at the
-    // available screen height; only then does the single content viewport
-    // become scrollable.
-    contentHeight: panel.fittedContentHeight(mainCol.implicitHeight)
+    contentWidth: panel.fittedContentWidth(Style.space(420))
+    // Capped like the built-in panels; longer content scrolls.
+    contentHeight: panel.fittedContentHeight(mainCol.implicitHeight, Style.space(620))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: urlField.activeFocus || root.editingRepo || root.confirmKind !== ""
+      blocked: urlField.activeFocus || root.editingRepo
 
       onCloseRequested: {
         if (root.confirmKind !== "") root.confirmKind = ""
+        else if (root.editingRepo) root.cancelEditRepo()
         else root.close()
       }
       onMoveRequested: function(dx, dy) {
+        if (root.confirmKind !== "") {
+          if (dx !== 0) confirm.selectedIndex = confirm.selectedIndex === 0 ? 1 : 0
+          return
+        }
         if (!root.configured) return
         if (dx !== 0) {
           var n = root.tabs.length
           root.activeTab = (root.activeTab + dx + n) % n
+        } else if (dy !== 0) {
+          contentScroll.contentY = Math.max(0, Math.min(contentScroll.contentHeight - contentScroll.height, contentScroll.contentY + dy * Style.space(48)))
         }
       }
+      onActivateRequested: {
+        if (root.confirmKind === "") return
+        if (confirm.selectedIndex === 1) root.confirmCurrent()
+        else root.confirmKind = ""
+      }
+      onTabRequested: function(direction) {
+        if (root.confirmKind !== "") return
+        if (!root.switchPanel(direction) && root.configured) root.activeTab = (root.activeTab + 1) % root.tabs.length
+      }
       onTextKey: function(t) {
+        if (root.confirmKind !== "") return
         if (t === "r" || t === "R") root.refresh(true)
         else if (t === "a" || t === "A") root.requestCatalogue("apply")
         else if (t === "p" || t === "P") root.requestCatalogue("publish")
@@ -1099,133 +1136,69 @@ Panel {
         interactive: contentHeight > height
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-      Column {
-        id: mainCol
-        width: contentScroll.width
-        spacing: Style.space(12)
+        Column {
+          id: mainCol
+          width: contentScroll.width
+          spacing: Style.space(12)
 
-        // Hero: the same anatomy as the built-in panels (icon, title, status
-        // line in small caps), with refresh as its only trailing control.
-        Item {
-          id: hero
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroRefresh.implicitHeight)
-
-          Text {
-            id: heroIcon
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.heroIconText
-            color: root.stateColor
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.display
-            opacity: root.configured ? 1.0 : 0.5
-          }
-
-          PanelActionButton {
-            id: heroRefresh
-            visible: root.configured
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            iconText: "󰑐"
-            tooltipText: "Refresh (r)"
+          PanelHero {
+            id: hero
+            width: parent.width
+            title: "Sync Mesh"
+            meta: root.heroStatus
             foreground: root.foreground
-            hoverColor: root.foreground
             fontFamily: root.fontFamily
-            enabled: !root.busy
-            onClicked: root.refresh(true)
-          }
-
-          Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.heroTitleInset(heroIcon.width)
-            anchors.right: heroRefresh.visible ? heroRefresh.left : parent.right
-            anchors.rightMargin: heroRefresh.visible ? Style.space(12) : 0
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Sync Mesh"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
-              width: parent.width
+            iconOpacity: root.configured ? 1.0 : 0.5
+            iconComponent: Component {
+              Text {
+                textFormat: Text.PlainText
+                text: "󰓦"
+                color: root.alarming || root.syncState === "error" ? root.urgent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.display
+              }
             }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.heroStatus.toUpperCase()
-              color: root.busy || root.pending ? root.stateColor : root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-              elide: Text.ElideRight
-              width: parent.width
+            trailingControl: Component {
+              PanelActionButton {
+                visible: root.configured
+                iconText: "󰑐"
+                tooltipText: "Refresh (r)"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: !root.busy
+                onClicked: root.refresh(true)
+              }
             }
           }
-        }
 
-        // What went wrong, and the one or two ways out of it.
-        Item {
-          visible: root.lastError !== ""
-          width: parent.width
-          implicitHeight: errorCol.implicitHeight
-
-          Text {
-            id: errorIcon
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.top: parent.top
-            text: "󰀦"
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-          }
-
+          // One status line, the way Dropbox shows its action status or error.
           Column {
-            id: errorCol
-            anchors.left: errorIcon.right
-            anchors.leftMargin: Style.space(8)
-            anchors.right: parent.right
+            width: parent.width
             spacing: Style.space(8)
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.errorShown
-              color: root.urgent
+              text: root.lastError !== "" ? root.errorShown
+                : (root.lastMessage !== "" ? root.lastMessage : (root.configured && root.activeTab === 0 ? root.summaryText : ""))
+              visible: text !== ""
+              color: root.lastError !== "" ? root.urgent : (root.lastMessage !== "" ? root.foreground : root.dim)
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
+              maximumLineCount: 4
+              elide: Text.ElideRight
             }
 
-            Flow {
-              visible: !root.busy && (root.lastArgs.length > 0 || !!(root.lastFailure && root.lastFailure.suggested_mib))
-              width: parent.width
-              spacing: Style.space(6)
+            Row {
+              visible: root.lastError !== "" && !root.busy && (root.lastArgs.length > 0 || !!(root.lastFailure && root.lastFailure.suggested_mib))
+              spacing: Style.spacing.sm
 
-              Button {
-                visible: root.lastArgs.length > 0
-                text: "Retry"
-                iconText: "󰑐"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                bordered: true
-                onClicked: root.retryLast()
-              }
               Button {
                 visible: !!(root.lastFailure && root.lastFailure.suggested_mib && root.lastFailure.limit)
                 text: root.lastFailure && root.lastFailure.suggested_mib
-                  ? ("Raise limit to " + Model.formatBytes(Number(root.lastFailure.suggested_mib) * 1048576) + " and retry")
+                  ? "Raise limit to " + Model.formatBytes(Number(root.lastFailure.suggested_mib) * 1048576)
                   : ""
-                iconText: "󰁝"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
@@ -1233,67 +1206,36 @@ Panel {
                 onClicked: {
                   var f = root.lastFailure
                   var again = root.lastArgs
-                  var again_stdin = root.lastStdinData
+                  var againStdin = root.lastStdinData
                   root.raiseLimit(String(f.limit), Number(f.suggested_mib))
                   root.pendingArgs = again
-                  root.pendingStdin = again_stdin
+                  root.pendingStdin = againStdin
                 }
+              }
+              Button {
+                visible: root.lastArgs.length > 0
+                text: "Retry"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                onClicked: root.retryLast()
               }
             }
           }
-        }
 
-        // The result of the last action, in one line.
-        Item {
-          visible: root.lastError === "" && root.lastMessage !== ""
-          width: parent.width
-          implicitHeight: messageText.implicitHeight
-
-          Text {
-            id: messageIcon
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.top: parent.top
-            text: "󰄬"
-            color: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-          }
-
-          Text {
-            id: messageText
-            anchors.left: messageIcon.right
-            anchors.leftMargin: Style.space(8)
-            anchors.right: parent.right
-            textFormat: Text.PlainText
-            text: root.lastMessage
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        PanelSeparator {
-          foreground: root.foreground
-        }
-        // ---------------- SETUP ----------------
-        Item {
-          visible: !root.configured
-          width: parent.width
-          implicitHeight: setupCol.implicitHeight
-          height: implicitHeight
-
+          // ---------------- Not linked yet ----------------
           Column {
-            id: setupCol
+            visible: !root.configured
             width: parent.width
             spacing: Style.space(14)
+
+            PanelSeparator { foreground: root.foreground }
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: "Link a private GitHub repo to keep this machine's Omarchy setup in step with your other machines."
-              color: root.foreground
+              text: "Keep this machine's Omarchy setup in a private Git repo."
+              color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
@@ -1302,10 +1244,9 @@ Panel {
             GuideStep {
               step: "1"
               title: "Create a private repo"
-              body: "On github.com/new, name it omarchy-config, set it to Private and leave the extras unticked."
-              Flow {
-                width: parent.width
-                spacing: Style.space(6)
+              body: "Name it omarchy-config."
+              Row {
+                spacing: Style.spacing.sm
                 Button {
                   text: "Open GitHub"
                   iconText: "󰊤"
@@ -1316,15 +1257,14 @@ Panel {
                   onClicked: Quickshell.execDetached(["xdg-open", "https://github.com/new"])
                 }
                 Button {
-                  text: "Copy gh auth login"
-                  iconText: "󰆏"
-                  tooltipText: "The bar cannot ask for a GitHub password. Run this in a terminal, finish the browser login, then connect."
+                  text: "Copy login command"
+                  tooltipText: "gh auth login, for a terminal: the bar cannot ask for a password"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
                   onClicked: {
                     Quickshell.execDetached(["wl-copy", "gh auth login"])
-                    root.lastMessage = "Copied gh auth login. Run it in a terminal, finish the browser login, then connect."
+                    root.lastMessage = "Copied gh auth login. Run it in a terminal, then connect."
                   }
                 }
               }
@@ -1333,11 +1273,10 @@ Panel {
             GuideStep {
               step: "2"
               title: "Paste its URL"
-              body: "HTTPS, SSH or owner/repo. Use the same URL on every machine."
               TextField {
                 id: urlField
                 width: parent.width
-                placeholderText: "https://github.com/you/omarchy-config.git"
+                placeholderText: "you/omarchy-config"
                 text: root.repoUrlInput
                 foreground: root.foreground
                 font.family: root.fontFamily
@@ -1351,22 +1290,21 @@ Panel {
                   }
                 }
               }
-              Flow {
-                width: parent.width
-                spacing: Style.space(6)
+              Row {
+                spacing: Style.spacing.sm
                 Button {
                   text: root.busy ? "Connecting…" : "Connect"
-                  iconText: "󰓦"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
-                  enabled: !root.busy && String(root.repoUrlInput).trim() !== ""
                   bordered: true
+                  selected: String(root.repoUrlInput).trim() !== ""
+                  enabled: !root.busy && String(root.repoUrlInput).trim() !== ""
                   onClicked: root.connectRepo()
                 }
                 Button {
                   text: "Use ~/Github/omarchy-config"
-                  tooltipText: "Link the clone you already keep on this machine"
+                  tooltipText: "Link the clone already on this machine"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   fontSize: Style.font.bodySmall
@@ -1382,136 +1320,45 @@ Panel {
             GuideStep {
               step: "3"
               title: "Send or choose"
-              body: "First machine: Send this machine. Every other machine: Choose items and apply only what you want. Display layout stays put unless you tick it."
+              body: "Send from the first machine, choose on the others."
             }
           }
-        }
 
-        // ---------------- CONFIGURED TABS ----------------
-        Row {
-          id: tabRow
-          visible: root.configured
-          width: parent.width
-          spacing: Style.spacing.sm
-          readonly property real tabWidth: (width - spacing * (root.tabs.length - 1)) / root.tabs.length
-
-          Repeater {
-            model: root.tabs
-            Button {
-              required property var modelData
-              required property int index
-              width: tabRow.tabWidth
-              iconText: modelData.icon
-              text: modelData.name
-              tooltipText: "Press " + (index + 1)
-              fontSize: Style.font.bodySmall
-              foreground: root.foreground
-              background: Commons.Color.background
-              accent: root.accent
-              fontFamily: root.fontFamily
-              selected: root.activeTab === index
-              bordered: false
-              horizontalPadding: Style.spacing.sm
-              verticalPadding: Style.space(4)
-              onClicked: root.activeTab = index
-            }
+          // ---------------- Linked ----------------
+          ButtonGroup {
+            visible: root.configured
+            options: [{ value: "0", label: "Overview" }, { value: "1", label: "Choose" }]
+            value: String(root.activeTab)
+            foreground: root.foreground
+            background: "transparent"
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            focusable: false
+            onChanged: function(v) { root.activeTab = Number(v) }
           }
-        }
-
-        Item {
-          id: scrollArea
-          visible: root.configured
-          width: parent.width
-          implicitHeight: loader.implicitHeight
-          height: implicitHeight
 
           Loader {
             id: loader
+            visible: root.configured
             width: parent.width
-            sourceComponent: {
-              if (root.activeTab === 1) return tabChangesComp
-              return tabOverviewComp
-            }
+            sourceComponent: root.activeTab === 1 ? tabChangesComp : tabOverviewComp
           }
         }
       }
-      }
 
-      // Confirm overlay
-      Rectangle {
+      ConfirmDialog {
+        id: confirm
         anchors.fill: parent
-        visible: root.confirmKind !== ""
-        color: Util.alpha(Commons.Color.background, 0.7)
-
-        MouseArea { anchors.fill: parent; onClicked: root.confirmKind = "" }
-
-        BorderSurface {
-          anchors.centerIn: parent
-          width: Math.min(parent.width - Style.space(24), Style.space(360))
-          implicitHeight: confirmCol.implicitHeight + Style.space(28)
-          color: Commons.Color.popups.background
-          borderSpec: Border.flat(root.accent, Style.normalBorderWidth)
-          radius: Style.cornerRadius
-          padding: Style.space(16)
-
-          MouseArea { anchors.fill: parent; onClicked: {} }
-
-          Column {
-            id: confirmCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(16)
-            anchors.rightMargin: Style.space(16)
-            spacing: Style.space(12)
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: root.confirmText()
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.WordWrap
-            }
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              visible: text !== ""
-              text: root.confirmWarning()
-              color: root.urgent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.WordWrap
-            }
-
-            Row {
-              spacing: Style.space(8)
-              layoutDirection: Qt.RightToLeft
-              width: parent.width
-
-              Button {
-                text: root.confirmButtonText()
-                foreground: root.foreground
-                background: Commons.Color.background
-                accent: root.accent
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                bordered: true
-                selected: true
-                onClicked: root.confirmCurrent()
-              }
-              Button {
-                text: "Cancel"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                onClicked: root.confirmKind = ""
-              }
-            }
-          }
-        }
+        opened: root.confirmKind !== ""
+        message: root.confirmKind !== "" ? root.confirmText() : ""
+        confirmText: root.confirmButtonText()
+        cancelText: "Cancel"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        z: 20
+        onOpenedChanged: if (opened) selectedIndex = 1
+        onCanceled: root.confirmKind = ""
+        onConfirmed: root.confirmCurrent()
       }
     }
   }
@@ -1519,190 +1366,144 @@ Panel {
   Component {
     id: tabOverviewComp
     Column {
-      width: parent.width
+      width: parent ? parent.width : 0
       spacing: Style.space(12)
-
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: root.summaryText
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
-      }
 
       Column {
         width: parent.width
         spacing: Style.space(6)
 
-        Row {
-          id: primaryActions
-          width: parent.width
-          spacing: Style.spacing.sm
-          readonly property real actionWidth: (width - spacing * 2) / 3
-
-          Button {
-            width: primaryActions.actionWidth
-            text: "Choose items"
-            iconText: "󰄲"
-            tooltipText: "Pick what to apply or send, item by item (c)"
-            foreground: root.foreground
-            background: Commons.Color.background
-            accent: root.accent
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            bordered: true
-            selected: root.firstSync || root.alarming
-            onClicked: root.reviewChanges()
-          }
-          Button {
-            width: primaryActions.actionWidth
-            text: "Receive from repo"
-            iconText: "󰇚"
-            tooltipText: root.firstSync
-              ? "Take every safe item from the repo (asks first on a new machine)"
-              : "Apply the repo's updates; stops to ask when this machine changed too"
-            foreground: root.foreground
-            background: Commons.Color.background
-            accent: root.accent
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            bordered: true
-            enabled: !root.busy && root.syncState !== "empty"
-            onClicked: root.requestReceiveAll()
-          }
-          Button {
-            width: primaryActions.actionWidth
-            text: "Send this machine"
-            iconText: "󰕒"
-            tooltipText: "Send everything portable to the repo, then see what was sent and what was left out"
-            foreground: root.foreground
-            background: Commons.Color.background
-            accent: root.accent
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            bordered: true
-            selected: root.syncState === "empty"
-            enabled: !root.busy
-            onClicked: root.confirmKind = "resync-local"
-          }
+        ActionRow {
+          icon: "󰄲"
+          title: "Choose items"
+          caption: "Pick what to apply or send"
+          primary: root.primaryAction === "choose"
+          onActivated: root.reviewChanges()
         }
-
-        Flow {
-          width: parent.width
-          spacing: Style.space(4)
-
-          Button {
-            text: "Set up apps"
-            iconText: "󰏖"
-            tooltipText: "Install the applications saved in this profile"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            enabled: !root.busy
-            onClicked: root.confirmKind = "install-apps"
-          }
-          Button {
-            visible: !!(root.status && root.status.undo_available)
-            text: "Undo last apply"
-            iconText: "󰕌"
-            tooltipText: "Put back the files the last apply changed, from its backup"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            enabled: !root.busy
-            onClicked: root.confirmKind = "undo"
-          }
+        ActionRow {
+          icon: "󰇚"
+          title: "Receive from repo"
+          caption: root.firstSync ? "Every safe item, after a confirm" : "Every safe update"
+          primary: root.primaryAction === "receive"
+          enabled: !root.busy && root.syncState !== "empty"
+          onActivated: root.requestReceiveAll()
+        }
+        ActionRow {
+          icon: "󰕒"
+          title: "Send this machine"
+          caption: "Everything portable, then a report"
+          primary: root.primaryAction === "send"
+          enabled: !root.busy
+          onActivated: root.confirmKind = "resync-local"
         }
       }
 
-      // ---- Last send / apply: what moved, and what stayed behind and why.
+      Row {
+        spacing: Style.spacing.sm
+        leftPadding: Style.space(10) - Style.spacing.controlPaddingX
+        Button {
+          text: "Set up apps"
+          iconText: "󰏖"
+          tooltipText: "Install the apps saved in this profile"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          iconSize: Style.font.bodySmall
+          enabled: !root.busy
+          onClicked: root.confirmKind = "install-apps"
+        }
+        Button {
+          visible: !!(root.status && root.status.undo_available)
+          text: "Undo last apply"
+          iconText: "󰕌"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          iconSize: Style.font.bodySmall
+          enabled: !root.busy
+          onClicked: root.confirmKind = "undo"
+        }
+      }
+
+      // Last send or apply: what moved, and what stayed behind and why.
       Column {
         visible: !!root.lastReport
         width: parent.width
-        spacing: Style.space(2)
+        spacing: Style.space(10)
 
         PanelSeparator { foreground: root.foreground }
         SectionHead {
           text: {
             var r = root.lastReport
             if (!r) return ""
-            var verb = r.direction === "apply" ? "Applied here" : "Sent to the repo"
-            return verb + " · " + r.files + (r.files === 1 ? " file" : " files") + " · " + Model.formatBytes(r.bytes)
+            if (Number(r.files || 0) === 0) return r.direction === "apply" ? "Nothing to apply" : "Nothing new to send"
+            return (r.direction === "apply" ? "Applied" : "Sent") + " · " + r.files + (r.files === 1 ? " file" : " files") + " · " + Model.formatBytes(r.bytes)
           }
         }
-        Repeater {
-          model: root.lastReport ? (root.lastReport.moved || []) : []
-          InfoRow {
-            required property var modelData
-            width: parent.width
-            icon: Model.categoryIcon(modelData.category)
-            title: String(modelData.title || "")
-            detail: Model.itemsLine(modelData.items, 4)
-            trailing: Number(modelData.bytes || 0) > 0 ? Model.formatBytes(modelData.bytes) : ""
-          }
-        }
-        Text {
-          visible: !!root.lastReport && (root.lastReport.moved || []).length === 0
+        Column {
           width: parent.width
-          leftPadding: Style.space(10)
-          textFormat: Text.PlainText
-          text: "Nothing needed to move."
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
+          spacing: Style.space(6)
+          Repeater {
+            model: root.lastReport ? (root.lastReport.moved || []) : []
+            InfoRow {
+              required property var modelData
+              width: parent.width
+              icon: Model.categoryIcon(modelData.category)
+              title: String(modelData.title || "")
+              detail: Model.itemsLine(modelData.items, 3)
+              trailing: Number(modelData.bytes || 0) > 0 ? Model.formatBytes(modelData.bytes) : ""
+            }
+          }
         }
 
         SectionHead {
           visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 0
-          topSpace: Style.space(8)
-          tone: root.urgent
           text: root.lastReport ? ("Left out · " + root.lastReport.left_out_count) : ""
         }
-        Repeater {
-          model: root.lastReport ? (root.lastReport.left_out || []).slice(0, 8) : []
-          InfoRow {
-            required property var modelData
-            width: parent.width
-            icon: "󰜺"
-            iconColor: root.dim
-            title: String(modelData.path || "")
-            titleElide: Text.ElideMiddle
-            detail: String(modelData.reason || "")
-          }
-        }
-        Text {
-          visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 8
+        Column {
+          visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 0
           width: parent.width
-          leftPadding: Style.space(10)
-          textFormat: Text.PlainText
-          text: root.lastReport ? ("+" + (Number(root.lastReport.left_out_count) - 8) + " more") : ""
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
+          spacing: Style.space(6)
+          Repeater {
+            model: root.lastReport ? (root.lastReport.left_out || []).slice(0, 6) : []
+            InfoRow {
+              required property var modelData
+              width: parent.width
+              icon: "󰜺"
+              iconColor: root.dim
+              title: String(modelData.path || "")
+              titleElide: Text.ElideMiddle
+              detailLines: 2
+              detail: String(modelData.reason || "").replace(/\s*\([^)]*\)\s*$/, "")
+            }
+          }
+          Text {
+            visible: !!root.lastReport && Number(root.lastReport.left_out_count || 0) > 6
+            textFormat: Text.PlainText
+            text: root.lastReport ? ((Number(root.lastReport.left_out_count) - 6) + " more") : ""
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
         }
       }
 
-      // ---- Storage and limits.
+      // Storage and limits.
       Column {
         visible: !!(root.status && root.status.storage)
         width: parent.width
-        spacing: Style.space(4)
+        spacing: Style.space(10)
 
         PanelSeparator { foreground: root.foreground }
         SectionHead {
           text: "Storage"
           action: Component {
-            Button {
+            PanelActionButton {
               visible: !!(root.status.storage && root.status.storage.near_limit)
-              text: "Raise limit"
               iconText: "󰁝"
               tooltipText: "Double the clone limit"
               foreground: root.foreground
               fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              verticalPadding: Style.space(2)
               enabled: !root.busy
               onClicked: {
                 var lim = (root.status.storage && root.status.storage.limits) || {}
@@ -1711,38 +1512,38 @@ Panel {
             }
           }
         }
-        TablePair {
-          label: "Repo files"
-          value: Model.formatBytes((root.status.storage || {}).worktree_bytes)
-        }
-        TablePair {
-          label: "History"
-          value: {
-            var s = root.status.storage || {}
-            return Model.formatBytes(s.history_bytes) + (s.partial_clone ? " · slim copy, old versions stay on the server" : "")
+        Column {
+          width: parent.width
+          spacing: Style.spacing.labelGap
+          InfoPair { label: "Repo files"; value: Model.formatBytes((root.status.storage || {}).worktree_bytes) }
+          InfoPair {
+            label: "History"
+            value: {
+              var s = root.status.storage || {}
+              return Model.formatBytes(s.history_bytes) + (s.partial_clone ? " · slim" : "")
+            }
           }
-        }
-        TablePair {
-          label: "Limits"
-          tone: (root.status.storage && root.status.storage.near_limit) ? root.urgent : root.foreground
-          value: {
-            var lim = (root.status.storage || {}).limits || {}
-            return "clone " + Model.formatBytes(Number(lim.max_clone_mib || 0) * 1048576)
-              + " · each apply or send " + Model.formatBytes(Number(lim.max_operation_mib || 0) * 1048576)
-              + " · each file " + Number(lim.max_file_mib || 0) + " MB"
+          InfoPair {
+            label: "Limits"
+            tone: (root.status.storage && root.status.storage.near_limit) ? root.urgent : root.foreground
+            value: {
+              var lim = (root.status.storage || {}).limits || {}
+              return Model.formatBytes(Number(lim.max_clone_mib || 0) * 1048576) + " clone · "
+                + Number(lim.max_file_mib || 0) + " MB a file"
+            }
           }
-        }
-        TablePair {
-          visible: Number((root.status.storage || {}).cleaned_bytes || 0) > 0
-          label: "Cleaned"
-          value: Model.formatBytes((root.status.storage || {}).cleaned_bytes) + " left by an interrupted download"
+          InfoPair {
+            visible: Number((root.status.storage || {}).cleaned_bytes || 0) > 0
+            label: "Cleaned up"
+            value: Model.formatBytes((root.status.storage || {}).cleaned_bytes)
+          }
         }
       }
 
-      // ---- The linked repo.
+      // The linked repo.
       Column {
         width: parent.width
-        spacing: Style.space(4)
+        spacing: Style.space(10)
 
         PanelSeparator { foreground: root.foreground }
         SectionHead {
@@ -1751,21 +1552,13 @@ Panel {
             PanelActionButton {
               visible: !root.editingRepo
               iconText: "󰏫"
-              tooltipText: "Use a different git repo"
+              tooltipText: "Use a different repo"
               foreground: root.foreground
-              hoverColor: root.foreground
               fontFamily: root.fontFamily
               enabled: !root.busy
               onClicked: root.startEditRepo()
             }
           }
-        }
-
-        TablePair {
-          visible: !root.editingRepo
-          label: "Remote"
-          value: String(root.status.repo_url || "—")
-          valueElide: Text.ElideMiddle
         }
 
         Column {
@@ -1777,7 +1570,7 @@ Panel {
           TextField {
             id: repoEditField
             width: parent.width
-            placeholderText: "https://github.com/you/omarchy-config.git"
+            placeholderText: "you/omarchy-config"
             text: root.repoUrlInput
             foreground: root.foreground
             font.family: root.fontFamily
@@ -1785,20 +1578,12 @@ Panel {
             onTextChanged: root.repoUrlInput = text
             onAccepted: root.saveEditRepo()
           }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: "HTTPS, SSH, owner/repo or a local path. An empty private repo can be seeded from this machine."
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
           Row {
-            spacing: Style.space(6)
+            spacing: Style.spacing.sm
             Button {
               text: root.busy ? "Switching…" : "Save"
               bordered: true
+              selected: true
               foreground: root.foreground
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
@@ -1816,163 +1601,97 @@ Panel {
           }
         }
 
-        TablePair { label: "Branch"; value: String((root.status.branch || "—") + (root.status.head ? " @ " + root.status.head : "")) }
-        TablePair {
-          label: "Source commit"
-          value: {
-            var when = root.status.remote_committed_at || root.status.head_committed_at
-            var commit = root.status.remote_head || root.status.head || "—"
-            return commit + " · " + Model.relativeAgo(when)
+        Column {
+          width: parent.width
+          spacing: Style.spacing.labelGap
+          InfoPair { visible: !root.editingRepo; label: "Remote"; value: Model.repoName(root.status.repo_url) || "—" }
+          InfoPair { label: "Branch"; value: String((root.status.branch || "—") + (root.status.head ? " @ " + root.status.head : "")) }
+          InfoPair { label: "Ahead / behind"; value: String(root.status.ahead || 0) + " / " + String(root.status.behind || 0) }
+          InfoPair { label: "Last apply"; value: Model.relativeAgo(root.status.last_apply_at) }
+          InfoPair { label: "Last send"; value: Model.relativeAgo(root.status.last_publish_at) }
+          InfoPair {
+            label: "Profile"
+            value: {
+              var bits = []
+              if (root.inspect && root.inspect.theme) bits.push(root.inspect.theme.display || root.inspect.theme.slug || "")
+              if (root.inspect && root.inspect.bar && root.inspect.bar.position) bits.push(root.inspect.bar.position + " bar")
+              if (root.inspect && root.inspect.idle && root.inspect.idle.lock) bits.push("lock " + (Number(root.inspect.idle.lock) / 60) + " min")
+              return bits.filter(function(b) { return b !== "" }).join(" · ") || "—"
+            }
           }
-        }
-        TablePair { label: "Ahead / behind"; value: String(root.status.ahead || 0) + " / " + String(root.status.behind || 0) }
-        TablePair { label: "Last apply"; value: Model.relativeAgo(root.status.last_apply_at) }
-        TablePair { label: "Last send"; value: Model.relativeAgo(root.status.last_publish_at) }
-        TablePair {
-          label: "Theme"
-          value: {
-            if (!root.inspect || !root.inspect.theme) return "—"
-            var t = root.inspect.theme
-            var name = t.display || t.slug || "—"
-            return t.custom ? (name + " (custom overlay)") : name
+          InfoPair { label: "Version"; value: String((root.status && root.status.plugin_version) || "1.4.0") }
+          InfoPair {
+            visible: !!(root.status && root.status.fetch_error)
+            label: "Fetch"
+            tone: root.urgent
+            value: String(root.status.fetch_error || "")
           }
-        }
-        TablePair { label: "Bar position"; value: root.inspect && root.inspect.bar ? String(root.inspect.bar.position || "—") : "—" }
-        TablePair {
-          label: "Idle lock"
-          value: root.inspect && root.inspect.idle && root.inspect.idle.lock
-            ? (Number(root.inspect.idle.lock) / 60) + " min"
-            : "—"
-        }
-        TablePair { label: "Version"; value: "Sync Mesh " + String((root.status && root.status.plugin_version) || "1.4.0") }
-        TablePair {
-          visible: !!(root.status && root.status.fetch_error)
-          label: "Fetch"
-          tone: root.urgent
-          value: String(root.status.fetch_error || "")
         }
       }
     }
   }
+
   Component {
     id: tabChangesComp
     Column {
-      width: parent.width
-      spacing: Style.space(10)
+      width: parent ? parent.width : 0
+      spacing: Style.space(12)
 
-      Flow {
-        width: parent.width
-        spacing: Style.spacing.sm
-
-        Button {
-          text: "Apply to this machine · " + root.applySelection.count
-          iconText: "󰇚"
-          tooltipText: "Apply the ticked items here (a). A backup is made first."
-          foreground: root.foreground
-          background: Commons.Color.background
-          accent: root.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.bodySmall
-          bordered: true
-          selected: root.applySelection.count > 0
-          enabled: !root.busy && root.applySelection.count > 0
-          onClicked: root.requestCatalogue("apply")
-        }
-        Button {
-          text: "Send to repo · " + root.publishSelection.count
-          iconText: "󰕒"
-          tooltipText: "Send the ticked items from this machine to the repo (p)"
-          foreground: root.foreground
-          background: Commons.Color.background
-          accent: root.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.bodySmall
-          bordered: true
-          enabled: !root.busy && root.publishSelection.count > 0
-          onClicked: root.requestCatalogue("publish")
-        }
-        Button {
-          visible: Model.pickedCount(root.catalogueEntries, root.catPicks) > 0
-          text: "Untick all"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          fontSize: Style.font.bodySmall
-          onClicked: root.catPicks = ({})
-        }
-      }
-
+      // One primary action (Apply), the others quieter.
       Item {
         width: parent.width
-        implicitHeight: Math.max(chooseHint.implicitHeight, sameSwitch.implicitHeight)
+        implicitHeight: toolRow.implicitHeight
 
-        Text {
-          id: chooseHint
+        Row {
+          id: toolRow
           anchors.left: parent.left
-          anchors.right: sameLabel.left
-          anchors.rightMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: "Only ticked items change."
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
+          spacing: Style.spacing.sm
+
+          Button {
+            text: "Apply · " + root.applySelection.count
+            tooltipText: "Apply the ticked items here (a). A backup is made first."
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            bordered: true
+            selected: root.applySelection.count > 0
+            enabled: !root.busy && root.applySelection.count > 0
+            onClicked: root.requestCatalogue("apply")
+          }
+          Button {
+            text: "Send · " + root.publishSelection.count
+            tooltipText: "Send the ticked items to the repo (p)"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            enabled: !root.busy && root.publishSelection.count > 0
+            onClicked: root.requestCatalogue("publish")
+          }
+          Button {
+            visible: Model.pickedCount(root.catalogueEntries, root.catPicks) > 0
+            text: "Clear"
+            tooltipText: "Untick all"
+            foreground: root.dim
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.catPicks = ({})
+          }
         }
-        Text {
-          id: sameLabel
-          anchors.right: sameSwitch.left
-          anchors.rightMargin: Style.space(4)
-          anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: "Show unchanged"
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-        }
-        ToggleSwitch {
-          id: sameSwitch
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          checked: root.showSame
-          foreground: root.foreground
-          accent: root.accent
-          onToggled: root.showSame = !root.showSame
-        }
+
       }
 
       Column {
         visible: root.conflictFiles.length > 0
         width: parent.width
-        spacing: Style.space(2)
-        SectionHead { text: "Git conflicts · pick a side"; tone: root.urgent }
+        spacing: Style.space(6)
+        SectionHead { text: "Git conflicts"; tone: root.urgent }
         Repeater {
           model: root.conflictFiles
-          FileRow {
+          ConflictRow {
             required property var modelData
             width: parent.width
-            pathLabel: String(modelData)
-            summary: "Unmerged path"
-            statusLabel: "Conflict"
-            extra: conflictButtons
-            property Component conflictButtons: Row {
-              spacing: Style.space(4)
-              Button {
-                text: "Keep local"
-                fontSize: Style.font.caption
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.resolveConflict(String(modelData), "ours")
-              }
-              Button {
-                text: "Take incoming"
-                fontSize: Style.font.caption
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.resolveConflict(String(modelData), "theirs")
-              }
-            }
+            path: String(modelData)
           }
         }
       }
@@ -1986,13 +1705,13 @@ Panel {
         text: root.busy ? "Reading the repo…" : "Nothing to list yet. Press r to refresh."
         color: root.dim
         font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.body
         horizontalAlignment: Text.AlignHCenter
       }
 
       Column {
         width: parent.width
-        spacing: Style.space(2)
+        spacing: Style.space(4)
 
         Repeater {
           model: root.catalogueCategories
@@ -2004,15 +1723,13 @@ Panel {
             readonly property int picked: { var _ = root.catPicks; return Model.pickedCount(rows, root.catPicks) }
             visible: rows.length > 0
             width: parent.width
-            spacing: Style.space(2)
+            spacing: Style.space(4)
 
             CursorSurface {
-              id: catHeadSurface
               width: parent.width
-              implicitHeight: catHead.implicitHeight + Style.space(12)
+              implicitHeight: catHead.implicitHeight + Style.spacing.rowPaddingX
               hasCursor: catHeadMa.containsMouse
               foreground: root.foreground
-              accent: root.accent
 
               MouseArea {
                 id: catHeadMa
@@ -2022,90 +1739,79 @@ Panel {
                 onClicked: root.toggleCategory(catBlock.modelData.id)
               }
 
-              Item {
+              RowLayout {
                 id: catHead
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(8)
-                anchors.rightMargin: Style.space(4)
-                implicitHeight: Math.max(catTitleCol.implicitHeight, catTickBtn.implicitHeight)
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(8)
+                spacing: Style.space(10)
 
                 Text {
-                  id: catChevron
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: Style.space(14)
-                  textFormat: Text.PlainText
-                  text: catBlock.expanded ? "󰅀" : "󰅂"
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-                Text {
-                  id: catIcon
-                  anchors.left: catChevron.right
-                  anchors.leftMargin: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: Style.space(22)
                   textFormat: Text.PlainText
                   text: Model.categoryIcon(catBlock.modelData.id)
-                  color: catBlock.picked > 0 ? root.accent : root.foreground
+                  color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.heading
+                  Layout.alignment: Qt.AlignVCenter
                 }
-                Column {
-                  id: catTitleCol
-                  anchors.left: catIcon.right
-                  anchors.leftMargin: Style.space(6)
-                  anchors.right: catTickBtn.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
+                ColumnLayout {
+                  Layout.fillWidth: true
                   spacing: Style.space(1)
                   Text {
-                    width: parent.width
+                    Layout.fillWidth: true
                     textFormat: Text.PlainText
                     text: catBlock.modelData.title
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
-                    font.bold: true
                     elide: Text.ElideRight
                   }
                   Text {
-                    width: parent.width
+                    Layout.fillWidth: true
                     textFormat: Text.PlainText
                     text: Model.categorySummary(catBlock.modelData, catBlock.picked)
-                    color: catBlock.picked > 0 ? root.accent : root.dim
+                    color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
                   }
                 }
-                Button {
-                  id: catTickBtn
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  visible: catBlock.modelData.to_apply > 0
-                  text: "Tick all"
-                  tooltipText: "Tick everything here that can be applied"
+                PanelActionButton {
+                  visible: catBlock.expanded && catBlock.modelData.to_apply > 0
+                  iconText: "󰄹"
+                  tooltipText: "Tick all to apply"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  fontSize: Style.font.caption
+                  Layout.alignment: Qt.AlignVCenter
                   onClicked: {
                     root.catPicks = Model.pickCategory(root.catalogueEntries, root.catPicks, catBlock.modelData.id, "apply", true)
                     if (!catBlock.expanded) root.toggleCategory(catBlock.modelData.id)
                   }
                 }
+                Text {
+                  textFormat: Text.PlainText
+                  text: catBlock.expanded ? "󰅀" : (Commons.I18n.rightToLeft ? "󰅁" : "󰅂")
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.icon
+                  Layout.alignment: Qt.AlignVCenter
+                }
               }
             }
 
-            Repeater {
-              model: catBlock.expanded ? catBlock.rows : []
-              CatalogueRow {
-                required property var modelData
-                width: catBlock.width
-                entry: modelData
+            Column {
+              visible: catBlock.expanded
+              width: parent.width
+              spacing: Style.space(2)
+              Repeater {
+                model: catBlock.expanded ? catBlock.rows : []
+                CatalogueRow {
+                  required property var modelData
+                  width: catBlock.width
+                  entry: modelData
+                }
               }
             }
           }
@@ -2123,44 +1829,134 @@ Panel {
           anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
-          text: root.hiddenCount + (root.hiddenCount === 1 ? " item is" : " items are") + " on your ignore list and never synced on their own."
+          text: root.hiddenCount + (root.hiddenCount === 1 ? " item ignored" : " items ignored")
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
+          elide: Text.ElideRight
         }
         Button {
           id: unhideBtn
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           text: "Unhide all"
-          iconText: "󰈈"
-          fontSize: Style.font.caption
           foreground: root.foreground
           fontFamily: root.fontFamily
+          fontSize: Style.font.caption
           enabled: !root.busy
           onClicked: root.unhideAll()
+        }
+      }
+
+      // The filter sits under the list, out of the way of the actions.
+      Item {
+        width: parent.width
+        implicitHeight: sameSwitch.implicitHeight
+        Text {
+          anchors.left: parent.left
+          anchors.leftMargin: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "Show unchanged"
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+        ToggleSwitch {
+          id: sameSwitch
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          checked: root.showSame
+          cursorRing: false
+          foreground: root.foreground
+          onToggled: root.showSame = !root.showSame
         }
       }
     }
   }
 
-  // One item of the catalogue: tick, name and what it holds, and how it
-  // compares with this machine. Ticked rows take the shell's selected fill.
+  // An action as a panel row, the way Dropbox offers its login: icon, title,
+  // one line of caption. The primary one carries the selected fill.
+  component ActionRow: CursorSurface {
+    id: actionRow
+    property string icon: ""
+    property string title: ""
+    property string caption: ""
+    property bool primary: false
+    signal activated()
+
+    width: parent ? parent.width : 0
+    implicitHeight: actionContent.implicitHeight + Style.spacing.rowPaddingX
+    hasCursor: actionMa.containsMouse && enabled
+    current: primary
+    foreground: root.foreground
+    opacity: enabled ? 1 : 0.5
+
+    MouseArea {
+      id: actionMa
+      anchors.fill: parent
+      hoverEnabled: true
+      enabled: actionRow.enabled
+      cursorShape: Qt.PointingHandCursor
+      onClicked: actionRow.activated()
+    }
+
+    RowLayout {
+      id: actionContent
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(10)
+
+      Text {
+        textFormat: Text.PlainText
+        text: actionRow.icon
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.heading
+        Layout.alignment: Qt.AlignVCenter
+      }
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: actionRow.title
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: actionRow.primary
+          elide: Text.ElideRight
+        }
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: actionRow.caption
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+    }
+  }
+
+  // One catalogue item: the kit's checkbox (as MultiSelect draws it), name,
+  // what it holds, and its state as a badge.
   component CatalogueRow: CursorSurface {
     id: rowRoot
     property var entry: ({})
     readonly property bool picked: !!root.catPicks[String(entry.id || "")]
     readonly property bool actionable: !!(entry.can_apply || entry.can_publish)
     readonly property string entryState: String(entry.state || "")
-    readonly property color stateTone: Model.stateTone(entryState) === "accent" ? root.accent
-      : (Model.stateTone(entryState) === "urgent" ? root.urgent
-      : (Model.stateTone(entryState) === "foreground" ? root.foreground : root.dim))
-    implicitHeight: rowContent.implicitHeight + Style.space(12)
+
+    implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
     hasCursor: rowMa.containsMouse && actionable
     current: picked
     foreground: root.foreground
-    accent: root.accent
 
     MouseArea {
       id: rowMa
@@ -2171,52 +1967,43 @@ Panel {
       onClicked: root.toggleCatalogue(String(rowRoot.entry.id || ""))
     }
 
-    Item {
+    RowLayout {
       id: rowContent
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(26)
+      anchors.leftMargin: Style.space(10)
       anchors.rightMargin: Style.space(10)
-      implicitHeight: Math.max(tick.implicitHeight, info.implicitHeight)
+      spacing: Style.space(10)
 
-      Text {
-        id: tick
-        anchors.left: parent.left
-        anchors.top: parent.top
-        textFormat: Text.PlainText
-        text: rowRoot.picked ? "󰄵" : "󰄱"
-        color: rowRoot.picked ? root.accent : root.dim
+      BorderSurface {
+        id: checkbox
+        Layout.preferredWidth: Style.space(16)
+        Layout.preferredHeight: Style.space(16)
+        Layout.alignment: Qt.AlignVCenter
         opacity: rowRoot.actionable ? 1 : 0.35
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.heading
-      }
-
-      Text {
-        id: stateLabel
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.topMargin: Style.space(2)
-        textFormat: Text.PlainText
-        text: Model.catalogueStateShort(rowRoot.entryState).toUpperCase()
-        color: rowRoot.stateTone
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        font.bold: true
-        font.letterSpacing: 1.0
-      }
-
-      Column {
-        id: info
-        anchors.left: tick.right
-        anchors.leftMargin: Style.space(8)
-        anchors.right: stateLabel.left
-        anchors.rightMargin: Style.space(10)
-        anchors.top: parent.top
-        spacing: Style.space(1)
-
+        radius: Math.max(2, Style.cornerRadius / 2)
+        color: rowRoot.picked ? Style.selectedFillFor(root.foreground, Commons.Color.accent) : "transparent"
+        borderSpec: rowRoot.picked
+          ? Border.controlSpec("selected", root.foreground, Commons.Color.accent)
+          : Border.controlSpec("normal", root.foreground, Commons.Color.accent)
         Text {
-          width: parent.width
+          anchors.centerIn: parent
+          visible: rowRoot.picked
+          textFormat: Text.PlainText
+          text: "✓"
+          color: Style.selectedStateColor(root.foreground, Commons.Color.accent)
+          font.family: root.fontFamily
+          font.pixelSize: Math.round(checkbox.height * 0.85)
+          font.bold: true
+        }
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+        Text {
+          Layout.fillWidth: true
           textFormat: Text.PlainText
           text: String(rowRoot.entry.name || rowRoot.entry.id || "")
           color: root.foreground
@@ -2226,8 +2013,8 @@ Panel {
           elide: Text.ElideRight
         }
         Text {
+          Layout.fillWidth: true
           visible: text !== ""
-          width: parent.width
           textFormat: Text.PlainText
           text: String(rowRoot.entry.detail || "")
           color: root.dim
@@ -2236,18 +2023,94 @@ Panel {
           elide: Text.ElideRight
         }
         Text {
+          Layout.fillWidth: true
           visible: !!rowRoot.entry.runs_code && !!rowRoot.entry.can_apply
-          width: parent.width
           textFormat: Text.PlainText
-          text: "󰅩  Runs code here. Apply only if you trust it."
+          text: "Runs code here"
           color: root.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
         }
       }
+
+      StateBadge {
+        Layout.alignment: Qt.AlignVCenter
+        // A ticked "Not picked" item is no longer that: it reads Picked.
+        text: rowRoot.picked && rowRoot.entryState === "not-picked" ? "Picked" : Model.catalogueStateShort(rowRoot.entryState)
+        tone: Model.stateTone(rowRoot.entryState) === "urgent" ? root.urgent
+          : (Model.stateTone(rowRoot.entryState) === "dim" && !rowRoot.picked ? root.dim : root.foreground)
+      }
     }
   }
+
+  // The shell's badge: PanelHero's detail pill (normal control border,
+  // corner radius, bold small text), at caption size for rows.
+  component StateBadge: BorderSurface {
+    id: badge
+    property string text: ""
+    property color tone: root.dim
+    visible: text !== ""
+    implicitWidth: badgeText.implicitWidth + Style.space(10)
+    implicitHeight: badgeText.implicitHeight + Style.space(4)
+    color: "transparent"
+    borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
+    radius: Style.cornerRadius
+    Text {
+      id: badgeText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: badge.text
+      color: badge.tone
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+  }
+
+  // A merge conflict: the path, and the two ways out.
+  component ConflictRow: CursorSurface {
+    id: conflictRow
+    property string path: ""
+    implicitHeight: conflictContent.implicitHeight + Style.spacing.rowPaddingX
+    hasCursor: conflictMa.containsMouse
+    foreground: root.foreground
+    MouseArea { id: conflictMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+    RowLayout {
+      id: conflictContent
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(8)
+      Text {
+        Layout.fillWidth: true
+        textFormat: Text.PlainText
+        text: conflictRow.path
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        elide: Text.ElideMiddle
+      }
+      Button {
+        text: "Keep mine"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        bordered: true
+        onClicked: root.resolveConflict(conflictRow.path, "ours")
+      }
+      Button {
+        text: "Take repo's"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: root.resolveConflict(conflictRow.path, "theirs")
+      }
+    }
+  }
+
   // A numbered setup step; controls declared inside sit under its text.
   component GuideStep: Item {
     property string step: ""
@@ -2264,9 +2127,9 @@ Panel {
       width: Style.space(22)
       textFormat: Text.PlainText
       text: step
-      color: root.accent
+      color: root.dim
       font.family: root.fontFamily
-      font.pixelSize: Style.font.heading
+      font.pixelSize: Style.font.body
       font.bold: true
     }
 
@@ -2275,7 +2138,7 @@ Panel {
       anchors.left: stepNumber.right
       anchors.leftMargin: Style.space(6)
       anchors.right: parent.right
-      spacing: Style.space(4)
+      spacing: Style.space(2)
       Text {
         width: parent.width
         textFormat: Text.PlainText
@@ -2283,11 +2146,11 @@ Panel {
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
-        font.bold: true
         wrapMode: Text.WordWrap
       }
       Text {
         width: parent.width
+        visible: body !== ""
         textFormat: Text.PlainText
         text: body
         color: root.dim
@@ -2299,45 +2162,43 @@ Panel {
         id: stepExtra
         width: parent.width
         spacing: Style.space(8)
-        topPadding: children.length > 0 ? Style.space(4) : 0
+        topPadding: children.length > 0 ? Style.space(8) : 0
       }
     }
   }
 
-  // Section header in the shell's small-caps style, with an optional
-  // trailing control.
+  // PanelSectionHeader with an optional trailing control; uppercase the way
+  // the built-in panels print their section names.
   component SectionHead: Item {
     property string text: ""
-    property color tone: root.dim
-    property real topSpace: 0
+    property color tone: Qt.darker(root.foreground, 1.4)
     property Component action: null
     width: parent ? parent.width : 100
-    implicitHeight: Math.max(headText.implicitHeight, actionLoader.item && actionLoader.item.visible ? actionLoader.implicitHeight : 0) + topSpace + Style.space(4)
+    // A trailing control is a PanelActionButton; reserve its height up front
+    // rather than reading it back, which would loop through the anchors.
+    implicitHeight: action ? Math.max(headText.implicitHeight, Math.round(Math.max(Style.space(22), Style.font.icon + Style.spacing.sm * 2)) | 1) : headText.implicitHeight
 
     PanelSectionHeader {
       id: headText
       anchors.left: parent.left
       anchors.right: actionLoader.left
       anchors.rightMargin: Style.space(8)
-      anchors.bottom: parent.bottom
-      anchors.bottomMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
       text: parent.text.toUpperCase()
       foreground: root.foreground
       fontFamily: root.fontFamily
       color: parent.tone
-      font.letterSpacing: 1.2
       elide: Text.ElideRight
     }
     Loader {
       id: actionLoader
       anchors.right: parent.right
-      anchors.verticalCenter: headText.verticalCenter
+      anchors.verticalCenter: parent.verticalCenter
       sourceComponent: parent.action
     }
   }
 
-  // A read-only line in a report: icon, title, one line of detail, and an
-  // optional figure on the trailing edge.
+  // A read-only report line: icon, title, caption, optional figure.
   component InfoRow: Item {
     property string icon: ""
     property color iconColor: root.foreground
@@ -2345,181 +2206,92 @@ Panel {
     property int titleElide: Text.ElideRight
     property string detail: ""
     property string trailing: ""
-    implicitHeight: Math.max(infoIcon.implicitHeight, infoCol.implicitHeight) + Style.space(8)
+    property int detailLines: 1
+    implicitHeight: infoContent.implicitHeight
 
-    Text {
-      id: infoIcon
+    RowLayout {
+      id: infoContent
       anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(22)
-      textFormat: Text.PlainText
-      text: icon
-      color: iconColor
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.heading
-    }
-    Text {
-      id: infoTrailing
       anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      textFormat: Text.PlainText
-      text: trailing
-      color: root.dim
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-    }
-    Column {
-      id: infoCol
-      anchors.left: infoIcon.right
-      anchors.leftMargin: Style.space(6)
-      anchors.right: infoTrailing.left
-      anchors.rightMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: title
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        elide: titleElide
-      }
-      Text {
-        visible: text !== ""
-        width: parent.width
-        textFormat: Text.PlainText
-        text: detail
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-        maximumLineCount: 2
-        elide: Text.ElideRight
-      }
-    }
-  }
-
-  component FileRow: CursorSurface {
-    id: fileRowRoot
-    property string pathLabel: ""
-    property string localPath: ""
-    property string repoPath: ""
-    property string summary: ""
-    property string statusLabel: ""
-    property Component extra: Item { width: 0; height: 1 }
-    property bool clickable: true
-    width: parent ? parent.width : 100
-    implicitHeight: Math.max(fileCol.implicitHeight, extraLoader.implicitHeight, actionButtons.implicitHeight) + Style.space(10)
-    hasCursor: fileRowMa.containsMouse
-    foreground: root.foreground
-    accent: root.accent
-
-    MouseArea {
-      id: fileRowMa
-      anchors.fill: parent
-      hoverEnabled: true
-      acceptedButtons: Qt.NoButton
-    }
-
-    Row {
-      anchors.fill: parent
       anchors.leftMargin: Style.space(10)
-      anchors.rightMargin: Style.space(6)
-      spacing: Style.space(6)
-
-      Column {
-        id: fileCol
-        width: parent.width - (extraLoader.item ? extraLoader.width + parent.spacing : 0) - (fileRowRoot.clickable ? actionButtons.width + parent.spacing : 0)
-        anchors.verticalCenter: parent.verticalCenter
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(10)
+      Text {
+        textFormat: Text.PlainText
+        text: icon
+        color: iconColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.alignment: Qt.AlignVCenter
+      }
+      ColumnLayout {
+        Layout.fillWidth: true
         spacing: Style.space(1)
         Text {
-          width: parent.width
+          Layout.fillWidth: true
           textFormat: Text.PlainText
-          text: fileRowRoot.pathLabel
+          text: title
           color: root.foreground
           font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          elide: Text.ElideMiddle
+          font.pixelSize: Style.font.body
+          elide: titleElide
         }
         Text {
-          width: parent.width
+          Layout.fillWidth: true
+          visible: text !== ""
           textFormat: Text.PlainText
-          text: fileRowRoot.summary + (fileRowRoot.statusLabel ? " · " + fileRowRoot.statusLabel : "")
+          text: detail
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
+          wrapMode: detailLines > 1 ? Text.WordWrap : Text.NoWrap
+          maximumLineCount: detailLines
           elide: Text.ElideRight
         }
       }
-
-      Loader {
-        id: extraLoader
-        anchors.verticalCenter: parent.verticalCenter
-        sourceComponent: fileRowRoot.extra
-      }
-
-      Row {
-        id: actionButtons
-        visible: fileRowRoot.clickable
-        spacing: Style.space(2)
-        anchors.verticalCenter: parent.verticalCenter
-
-        PanelActionButton {
-          iconText: "󰉋"
-          tooltipText: "Open in the file manager"
-          foreground: root.foreground
-          hoverColor: root.accent
-          fontFamily: root.fontFamily
-          onClicked: root.openFile(fileRowRoot.pathLabel, fileRowRoot.localPath, fileRowRoot.repoPath)
-        }
-        PanelActionButton {
-          iconText: "󰞷"
-          tooltipText: "Open a terminal here"
-          foreground: root.foreground
-          hoverColor: root.accent
-          fontFamily: root.fontFamily
-          onClicked: root.openTerminal(fileRowRoot.pathLabel, fileRowRoot.localPath, fileRowRoot.repoPath)
-        }
+      Text {
+        visible: text !== ""
+        textFormat: Text.PlainText
+        text: trailing
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        Layout.alignment: Qt.AlignVCenter
       }
     }
   }
 
-  component TablePair: Item {
+  // Label and value on one line, as Dropbox and Power show their figures.
+  component InfoPair: Item {
     property string label: ""
     property string value: ""
     property color tone: root.foreground
-    property int valueElide: Text.ElideNone
     width: parent ? parent.width : 100
-    implicitHeight: Math.max(pairLabel.implicitHeight, pairVal.implicitHeight)
+    implicitHeight: Math.max(pairLabel.implicitHeight, pairValue.implicitHeight)
     Text {
       id: pairLabel
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
       textFormat: Text.PlainText
       text: label
-      color: root.dim
+      color: root.foreground
+      opacity: 0.6
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      anchors.top: parent.top
-      width: Math.min(Style.space(120), parent.width * 0.3)
-      elide: Text.ElideRight
     }
     Text {
-      id: pairVal
+      id: pairValue
+      anchors.left: pairLabel.right
+      anchors.leftMargin: Style.space(12)
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      horizontalAlignment: Text.AlignRight
       textFormat: Text.PlainText
       text: value
       color: tone
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      anchors.left: pairLabel.right
-      anchors.leftMargin: Style.space(8)
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      wrapMode: valueElide === Text.ElideNone ? Text.WordWrap : Text.NoWrap
-      elide: valueElide
+      elide: Text.ElideMiddle
     }
   }
 }

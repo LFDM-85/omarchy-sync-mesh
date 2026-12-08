@@ -108,7 +108,7 @@ Open **Choose items** and expand the categories: Plugins (everything under `~/.c
 
 **Display layout** (`hypr/monitors.lua`) stays on this machine. A second machine usually has different screens. Tick it in the catalogue only if you mean it.
 
-When it looks right, click **Send this machine** on the Sync tab. Confirm. The plugin copies those files into the private repo, commits, and pushes, showing progress as it uploads. When it finishes, the Sync tab lists what was **sent** and what was **left out and why** (for example a video over the 50 MiB per-file limit, or a symbolic link).
+When it looks right, click **Send this machine** on the Overview tab. Confirm. The plugin copies those files into the private repo, commits, and pushes, showing progress as it uploads. When it finishes, the Overview tab lists what was **sent** and what was **left out and why** (for example a video over the 50 MiB per-file limit, or a symbolic link).
 
 Your GitHub repo should now contain `hypr/`, `omarchy/`, `plugins/`, and so on — still **private**.
 
@@ -122,7 +122,7 @@ On the new Omarchy machine:
 2. Click the icon, paste the **same** private repo URL, Connect.
    The plugin downloads a slim copy (current files only, not every old wallpaper version) and shows progress.
 3. This time the repo is **not** empty. Click **Choose items** (or press `c`): a catalogue of every plugin, theme, AI skill/agent, changed shortcut, terminal, Hyprland file and application list in the repo, each with its state (New, Update, Same, Changed here, Both changed).
-4. Tick what you want (or **Tick all** on a category), then **Apply to this machine** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Sync tab restores it.
+4. Tick what you want (or the tick-all icon on an open category), then **Apply** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Overview tab restores it.
 
 **Receive from repo** takes every safe item at once instead. On a machine that has never synced, it asks before changing anything.
 
@@ -132,13 +132,13 @@ When the badge lights up, open the panel: **Receive from repo** brings the repo'
 
 All user themes under `~/.config/omarchy/themes/`, including wallpapers and videos, are included; each theme is its own item. The active theme is an item too; applying it runs `omarchy theme set` on the other machine. The README lists the AI Markdown directories and size limits.
 
-Both machines should use the **same Sync Mesh version** (shown in the Sync tab). Update with `omarchy plugin update lfdm85.omarchy-sync-mesh --yes`, then restart the shell if prompted. Removing the plugin also forgets the linked repo, so a reinstall starts at Connect.
+Both machines should use the **same Sync Mesh version** (shown in the Overview tab). Update with `omarchy plugin update lfdm85.omarchy-sync-mesh --yes`, then restart the shell if prompted. Removing the plugin also forgets the linked repo, so a reinstall starts at Connect.
 
 | You did this | Open the icon | Press |
 | --- | --- | --- |
 | Added a shortcut / plugin on this machine | Badge: local changes | **Send this machine** |
 | Published from the other machine | Badge: incoming updates | **Receive from repo** |
-| Want only one theme / plugin / skill | Choose items | Tick it, **Apply to this machine** |
+| Want only one theme / plugin / skill | Choose items | Tick it, **Apply** |
 | Both machines edited the same item | Choose → Both changed | Tick it and Apply (repo wins) or Send (this machine wins) |
 
 ---
@@ -166,13 +166,13 @@ Do not put API tokens, `.env` files, or private keys in the synced tree. If a ho
 The network stalled. Partial downloads were cleaned up; press **Retry**.
 
 **"... above the storage limit" / "per-operation size limit"**
-Nothing was changed. Press **Raise limit ... and retry** in the error, or pick fewer items at a time. Limits are listed on the Sync tab under Storage; `config_sync.py settings` shows and changes them.
+Nothing was changed. Press **Raise limit** under the error, or pick fewer items at a time. Limits are listed on the Overview tab under Storage; `config_sync.py settings` shows and changes them.
 
 **"Another Sync Mesh operation is still running"**
 A big download or upload is still going (maybe started by the automatic refresh). Wait for it, then press **Retry**.
 
 **Applied something by mistake**
-Press **Undo last apply** on the Sync tab. Files you edited after the apply are kept and listed.
+Press **Undo last apply** on the Overview tab. Files you edited after the apply are kept and listed.
 
 ## Keyboard while you set up
 
