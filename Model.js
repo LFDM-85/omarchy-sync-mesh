@@ -394,13 +394,224 @@ function countBy(files, statuses) {
   return filesByStatus(files, statuses).length
 }
 
-function relativeAgo(iso) {
-  if (!iso) return "never"
+// Text helpers take an optional translator `tr` ({ t(key) } from the panel's
+// catalog). Without one, or for a key the catalog lacks, they return English.
+function tx(tr, key, english) {
+  if (tr && tr.t) {
+    var s = tr.t(key)
+    if (s && s !== key) return s
+  }
+  return english
+}
+
+// A counted label: the translator's plural form for n, or the English one.
+function txn(tr, key, n, englishOne, englishOther) {
+  var count = Number(n)
+  if (tr && tr.n) {
+    var s = tr.n(key, count)
+    if (s && s !== key) return s.replace("%1", count)
+  }
+  return (count === 1 ? englishOne : englishOther).replace("%1", count)
+}
+
+function relativeAgo(iso, tr) {
+  if (!iso) return tx(tr, "time.never", "never")
   var then = Date.parse(iso)
   if (!isFinite(then)) return iso
   var seconds = Math.max(0, Math.floor((Date.now() - then) / 1000))
-  if (seconds < 60) return "just now"
-  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago"
-  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago"
-  return Math.floor(seconds / 86400) + "d ago"
+  if (seconds < 60) return tx(tr, "time.justNow", "just now")
+  if (seconds < 3600) return tx(tr, "time.minutes", "%1m ago").replace("%1", Math.floor(seconds / 60))
+  if (seconds < 86400) return tx(tr, "time.hours", "%1h ago").replace("%1", Math.floor(seconds / 3600))
+  return tx(tr, "time.days", "%1d ago").replace("%1", Math.floor(seconds / 86400))
+}
+
+// ---------------------------------------------------------------- catalogue
+// The catalogue (diff.catalogue from the backend) lists every plugin, theme,
+// AI skill, shortcut and config file as one pickable entry. Picks are a map
+// of entry id -> true. Only picked entries are ever sent to the backend.
+
+function formatBytes(n) {
+  var v = Number(n || 0)
+  var units = ["B", "KB", "MB", "GB"]
+  var i = 0
+  while (v >= 1024 && i < units.length - 1) { v = v / 1024; i++ }
+  if (i === 0) return Math.round(v) + " B"
+  return (v < 10 ? v.toFixed(1) : String(Math.round(v))) + " " + units[i]
+}
+
+function entriesForCategory(entries, cat, showSame) {
+  var out = []
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e.category !== cat) continue
+    if (!showSame && e.state === "same") continue
+    out.push(e)
+  }
+  return out
+}
+
+function canDo(entry, direction) {
+  if (!entry) return false
+  return direction === "apply" ? !!entry.can_apply : !!entry.can_publish
+}
+
+// Backend arguments for the picked entries in one direction, plus what the
+// confirm step needs to say: the names that will change, those that run code,
+// and picked entries that have nothing to do in this direction.
+function catalogueSelection(entries, picks, direction) {
+  var list = entries || []
+  var map = picks || {}
+  var args = []
+  var names = []
+  var codeNames = []
+  var nothing = []
+  var bytes = 0
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (!map[e.id]) continue
+    if (!canDo(e, direction)) { nothing.push(e.name); continue }
+    args.push("--item", e.id)
+    names.push(e.name)
+    if (e.runs_code) codeNames.push(e.name)
+    bytes += Number(direction === "apply" ? e.repo_bytes : e.local_bytes) || 0
+  }
+  return { args: args, names: names, codeNames: codeNames, nothing: nothing, count: names.length, bytes: bytes }
+}
+
+function pickedCount(entries, picks) {
+  var n = 0
+  var list = entries || []
+  var map = picks || {}
+  for (var i = 0; i < list.length; i++) if (map[list[i].id]) n++
+  return n
+}
+
+// Tick every entry of a category that has something to do in `direction`.
+function pickCategory(entries, picks, cat, direction, on) {
+  var next = {}
+  var keys = Object.keys(picks || {})
+  for (var k = 0; k < keys.length; k++) next[keys[k]] = picks[keys[k]]
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i]
+    if (e.category !== cat) continue
+    if (on && !canDo(e, direction)) continue
+    next[e.id] = !!on
+  }
+  return next
+}
+
+// Lines for the result card after Send / Apply.
+function reportLines(report) {
+  if (!report) return []
+  var out = []
+  var moved = report.moved || []
+  for (var i = 0; i < moved.length; i++) {
+    var g = moved[i]
+    var items = (g.items || []).slice(0, 4).join(", ")
+    var more = (g.items || []).length > 4 ? " +" + ((g.items || []).length - 4) + " more" : ""
+    var size = Number(g.bytes || 0) > 0 ? " · " + formatBytes(g.bytes) : ""
+    out.push(g.title + ": " + items + more + size)
+  }
+  return out
+}
+
+function leftOutLines(report, limit) {
+  if (!report) return []
+  var list = report.left_out || []
+  var n = limit || 6
+  var out = []
+  for (var i = 0; i < list.length && i < n; i++) out.push(list[i].path + " — " + list[i].reason)
+  var total = Number(report.left_out_count || list.length)
+  if (total > n) out.push("… and " + (total - n) + " more")
+  return out
+}
+
+function catalogueStateShort(state, tr) {
+  var key = String(state || "")
+  if (tr && key) {
+    var translated = tx(tr, "state." + key, "")
+    if (translated) return translated
+  }
+  switch (key) {
+    case "same": return "Same"
+    case "new": return "New"
+    case "update": return "Update"
+    case "changed-here": return "Changed here"
+    case "only-here": return "Only here"
+    case "conflict": return "Both changed"
+    case "removed-in-repo": return "Deleted in repo"
+    case "removed-here": return "Deleted here"
+    case "not-picked": return "Not picked"
+    default: return String(state || "")
+  }
+}
+
+// Counts for the Sync tab: items the repo could bring here, items this
+// machine could send.
+function catalogueCounts(entries) {
+  var toReceive = 0
+  var toSend = 0
+  var list = entries || []
+  for (var i = 0; i < list.length; i++) {
+    var st = list[i].state
+    if (list[i].can_apply && (st === "new" || st === "update" || st === "conflict" || st === "removed-in-repo")) toReceive++
+    if (list[i].can_publish && (st === "only-here" || st === "changed-here" || st === "conflict" || st === "removed-here")) toSend++
+  }
+  return { receive: toReceive, send: toSend }
+}
+
+// Nerd Font glyph for each catalogue category (the md- set the bar uses).
+function categoryIcon(category) {
+  switch (String(category || "")) {
+    case "plugins": return "󰐱"
+    case "themes": return "󰏘"
+    case "ai": return "󰚩"
+    case "shortcuts": return "󰌌"
+    case "hyprland": return "󰖯"
+    case "shell": return "󰍜"
+    case "terminals": return "󰆍"
+    case "packages": return "󰏖"
+    case "machine": return "󰍹"
+    default: return "󰈔"
+  }
+}
+
+// "a, b, c +2 more"
+function itemsLine(items, limit, tr) {
+  var list = items || []
+  var n = limit || 4
+  var head = list.slice(0, n).join(", ")
+  return list.length > n ? tx(tr, "list.more", "%1 +%2 more").replace("%1", head).replace("%2", list.length - n) : head
+}
+
+// One caption under a category title: only the counts that matter.
+function categorySummary(cat, picked, tr) {
+  // Short meta: what the repo brings, what this machine could send, what is
+  // ticked. Items left out on purpose earlier are not news, so they only
+  // show when nothing else does.
+  var parts = []
+  var notPicked = Number(cat.not_picked || 0)
+  var toApply = Number(cat.to_apply || 0) - notPicked
+  if (toApply > 0) parts.push(txn(tr, "category.toApply", toApply, "%1 to apply", "%1 to apply"))
+  if (Number(cat.to_publish || 0) > 0) parts.push(txn(tr, "category.toSend", cat.to_publish, "%1 to send", "%1 to send"))
+  if (Number(picked || 0) > 0) parts.push(txn(tr, "category.ticked", picked, "%1 ticked", "%1 ticked"))
+  if (parts.length === 0) parts.push(notPicked > 0
+    ? txn(tr, "category.notPicked", notPicked, "%1 not picked", "%1 not picked")
+    : txn(tr, "category.allSame", cat.in_repo, "%1 in repo · all the same", "%1 in repo · all the same"))
+  return parts.join(" · ")
+}
+
+// Colour role of a catalogue state: accent for what the repo brings,
+// foreground for what is only here, urgent for both sides, dim for the rest.
+function stateTone(state) {
+  switch (String(state || "")) {
+    case "new":
+    case "update": return "accent"
+    case "changed-here":
+    case "only-here": return "foreground"
+    case "conflict": return "urgent"
+    default: return "dim"
+  }
 }

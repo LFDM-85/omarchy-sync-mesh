@@ -37,21 +37,48 @@ MARKER_NAME = ".omarchy-config.json"
 MARKER_FORMAT = "omarchy-config"
 MAX_DIFF_LINES = 48
 MAX_DIFF_BYTES = 12_000
-CLONE_TIMEOUT = 120
-FETCH_TIMEOUT = 25
-PUSH_TIMEOUT = 60
+# Network git operations (clone, fetch, push, and merges that download blobs
+# in a partial clone) are not bounded by a fixed wall clock: a big theme repo
+# on a slow link legitimately takes minutes. They are stopped only when they
+# make no progress (no output and no bytes written) for NETWORK_STALL_SECONDS,
+# with NETWORK_HARD_TIMEOUT as an absolute ceiling.
+NETWORK_STALL_SECONDS = 90
+NETWORK_HARD_TIMEOUT = 60 * 60
+CLONE_TIMEOUT = NETWORK_HARD_TIMEOUT
+FETCH_TIMEOUT = NETWORK_HARD_TIMEOUT
+PUSH_TIMEOUT = NETWORK_HARD_TIMEOUT
+MERGE_TIMEOUT = NETWORK_HARD_TIMEOUT
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_SUBPROCESS_BYTES = 2 * 1024 * 1024
 MAX_INVENTORY_FILES = 20_000
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
-MAX_SYNC_FILE_BYTES = 50 * 1024 * 1024
 MAX_URL_INPUT_BYTES = 64 * 1024
+MIB = 1024 * 1024
+# GitHub rejects any single file over 100 MB, so the per-file cap can be
+# raised only up to this.
+MAX_FILE_MIB_CEILING = 95
+# Defaults for the user-adjustable limits (``settings`` command / panel).
+DEFAULT_LIMITS = {
+    # A single file larger than this is left out (and reported as left out).
+    "max_file_mib": 50,
+    # Bytes one apply/publish may copy (backup + installed files).
+    "max_operation_mib": 4096,
+    # On-disk budget for the managed clone *including* git history while git
+    # writes into it from the remote, and for the checked-out files at rest.
+    "max_clone_mib": 8192,
+}
+MAX_SYNC_FILE_BYTES = DEFAULT_LIMITS["max_file_mib"] * MIB
 # Hard on-disk budget for the managed clone while git (clone/fetch/pull/merge/
-# checkout) runs against an untrusted remote, and for the clone at rest.
-MAX_REPO_DISK_BYTES = 2 * 1024 * 1024 * 1024
+# checkout) runs against an untrusted remote, and for the checked-out tree.
+MAX_REPO_DISK_BYTES = DEFAULT_LIMITS["max_clone_mib"] * MIB
 # Aggregate bytes one apply/publish may copy (backup + installed files), so the
 # per-file cap cannot be multiplied by the inventory cap.
-MAX_SYNC_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_SYNC_TOTAL_BYTES = DEFAULT_LIMITS["max_operation_mib"] * MIB
+# Free space that must remain on the destination disk after an apply/publish.
+FREE_SPACE_MARGIN_BYTES = 256 * MIB
+# Leftover temporary files git leaves behind when a transfer is interrupted.
+GIT_GARBAGE_MIN_AGE_SECONDS = 120
+BIG_FILE_THRESHOLD = "4m"
 
 BIND_RE = re.compile(
     r"""o\.bind\(\s*"([^"]+)"\s*,\s*(?:nil|"([^"]*)")""",
@@ -63,7 +90,7 @@ SKIP_DIR_NAMES = {".git", "__pycache__", ".mypy_cache", ".pytest_cache", "node_m
 SKIP_FILE_NAMES = {".DS_Store"}
 SKIP_NAME_RE = re.compile(r"\.bak(\.|$)")
 PROTECTED_PLUGINS = {PLUGIN_ID}  # this plugin is excluded from sync so it does not self-report or overwrite itself
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.4.0"
 PACKAGE_RELS = ("packages/pacman.txt", "packages/aur.txt", "packages/flatpak.txt")
 
 FILE_SUMMARIES = {
@@ -91,6 +118,126 @@ class SyncError(Exception):
     def __init__(self, message: str, extra: dict[str, Any] | None = None):
         super().__init__(message)
         self.extra = extra or {}
+
+
+def home_relative(ctx: "Context", path: Path | str) -> str:
+    """Show a path under the home folder as ~/..., which is shorter to read."""
+    try:
+        return "~/" + str(Path(path).relative_to(ctx.home))
+    except ValueError:
+        return str(path)
+
+
+def human_bytes(n: int | float) -> str:
+    value = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}" if value < 10 else f"{value:.0f} {unit}"
+        value /= 1024
+    return f"{value:.0f} GB"
+
+
+# ---------------------------------------------------------------- progress
+# Long operations report what they are doing on stderr, one line each, as
+# "@@progress {json}". stdout stays a single JSON object for the result.
+_PROGRESS_ENABLED = False
+_last_progress = {"t": 0.0, "text": ""}
+
+
+def progress(text: str, phase: str = "", force: bool = False) -> None:
+    if not _PROGRESS_ENABLED:
+        return
+    now = time.monotonic()
+    if not force and text == _last_progress["text"]:
+        return
+    if not force and now - _last_progress["t"] < 0.4:
+        return
+    _last_progress["t"] = now
+    _last_progress["text"] = text
+    try:
+        sys.stderr.write("@@progress " + json.dumps({"phase": phase, "text": text}, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+_GIT_PROGRESS_RE = re.compile(
+    r"(Receiving objects|Resolving deltas|Writing objects|Compressing objects|Counting objects|"
+    r"Updating files|Checking out files|Enumerating objects|remote: Counting objects|remote: Compressing objects)"
+    r":\s+(\d+)%(?:\s*\(\d+/\d+\))?(?:,\s*([0-9.]+\s*[KMG]iB)(?:\s*\|\s*([0-9.]+\s*[KMG]iB/s))?)?"
+)
+_GIT_PHASE_WORDS = {
+    "Receiving objects": "downloading",
+    "Resolving deltas": "unpacking",
+    "Writing objects": "uploading",
+    "Compressing objects": "preparing",
+    "Counting objects": "counting",
+    "Enumerating objects": "counting",
+    "remote: Counting objects": "the remote is counting",
+    "remote: Compressing objects": "the remote is preparing",
+    "Updating files": "writing files",
+    "Checking out files": "writing files",
+}
+
+
+def describe_git_progress(label: str, chunk: str) -> str | None:
+    """Turn git's \\r-separated progress output into one short human line."""
+    last = None
+    for m in _GIT_PROGRESS_RE.finditer(chunk):
+        last = m
+    if not last:
+        return None
+    word = _GIT_PHASE_WORDS.get(last.group(1), last.group(1).lower())
+    text = f"{label}: {word} {last.group(2)}%"
+    if last.group(3):
+        text += f" · {last.group(3).replace('iB', 'B')}"
+    if last.group(4):
+        text += f" at {last.group(4).replace('iB', 'B')}"
+    return text
+
+
+# ---------------------------------------------------------------- settings
+def settings_path(ctx: "Context") -> Path:
+    return ctx.state_dir / "settings.json"
+
+
+def load_limits(ctx: "Context") -> dict[str, int]:
+    limits = dict(DEFAULT_LIMITS)
+    try:
+        raw = load_json(settings_path(ctx), default={}, within=ctx.state_dir)
+    except Exception:  # noqa: BLE001 — a broken settings file must not break sync
+        raw = {}
+    if isinstance(raw, dict):
+        for key in DEFAULT_LIMITS:
+            value = raw.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                limits[key] = value
+    limits["max_file_mib"] = min(limits["max_file_mib"], MAX_FILE_MIB_CEILING)
+    return limits
+
+
+def apply_limits(limits: dict[str, int]) -> None:
+    global MAX_SYNC_FILE_BYTES, MAX_REPO_DISK_BYTES, MAX_SYNC_TOTAL_BYTES
+    MAX_SYNC_FILE_BYTES = int(limits["max_file_mib"]) * MIB
+    MAX_REPO_DISK_BYTES = int(limits["max_clone_mib"]) * MIB
+    MAX_SYNC_TOTAL_BYTES = int(limits["max_operation_mib"]) * MIB
+
+
+def current_limits() -> dict[str, int]:
+    return {
+        "max_file_mib": MAX_SYNC_FILE_BYTES // MIB,
+        "max_operation_mib": MAX_SYNC_TOTAL_BYTES // MIB,
+        "max_clone_mib": MAX_REPO_DISK_BYTES // MIB,
+    }
+
+
+def raise_limit_hint(key: str, suggested_mib: int) -> str:
+    return (
+        f"Press Raise limit in the panel, or run: "
+        f"config_sync.py settings --set {key}={suggested_mib}"
+    )
 
 
 @dataclass
@@ -259,23 +406,32 @@ class ByteBudget:
     def consume(self, n: int) -> None:
         self.used += n
         if self.used > self.limit:
+            limit_mib = self.limit // MIB
             raise SyncError(
-                f"{self.what} exceeded the {self.limit // (1024 * 1024)} MiB per-operation size limit; "
-                "select fewer files at a time."
+                f"{self.what} stopped: it would copy more than the {limit_mib} MiB per-operation size limit. "
+                "Nothing past this point was changed. Select fewer items, or "
+                + raise_limit_hint("max_operation_mib", limit_mib * 2)
+                + ".",
+                extra={"limit": "max_operation_mib", "suggested_mib": limit_mib * 2},
             )
 
 
-def _tree_disk_usage(root: Path, cap: int | None = None) -> int:
+def _tree_disk_usage(root: Path, cap: int | None = None, skip_top: frozenset[str] = frozenset()) -> int:
     """Allocated bytes (st_blocks) under root without following symlinks —
     covers worktree files, loose objects, packs and their temp files alike.
-    Stops early once `cap` is exceeded so a runaway tree is not fully walked."""
+    Stops early once `cap` is exceeded so a runaway tree is not fully walked.
+    Names in skip_top are ignored directly under root (e.g. ".git" to measure
+    only the checked-out files)."""
     total = 0
     stack = [str(root)]
+    top = str(root)
     while stack:
         current = stack.pop()
         try:
             with os.scandir(current) as it:
                 for entry in it:
+                    if skip_top and current == top and entry.name in skip_top:
+                        continue
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -460,10 +616,45 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Content hashes keyed by the identity of the inode they were read from
+# (device, inode, size, mtime in ns). Themes with hundreds of MB of
+# wallpapers are then hashed once, not on every refresh. Loaded from and
+# saved to the state folder by main().
+_HASH_CACHE: dict[str, str] = {}
+_HASH_CACHE_DIRTY = [False]
+HASH_CACHE_MAX_ENTRIES = 50_000
+
+
+def load_hash_cache(ctx: "Context") -> None:
+    data = load_json(ctx.state_dir / "hash-cache.json", default={}, within=ctx.state_dir)
+    if isinstance(data, dict):
+        _HASH_CACHE.update({str(k): str(v) for k, v in data.items() if isinstance(v, str) and len(v) == 64})
+
+
+def save_hash_cache(ctx: "Context") -> None:
+    if not _HASH_CACHE_DIRTY[0] or not ctx.state_dir.is_dir():
+        return
+    data = _HASH_CACHE
+    if len(data) > HASH_CACHE_MAX_ENTRIES:
+        data = dict(list(data.items())[-HASH_CACHE_MAX_ENTRIES:])
+    try:
+        write_json(ctx.state_dir / "hash-cache.json", data, within=ctx.state_dir)
+    except (OSError, SyncError):
+        pass
+
+
 def sha256_file(path: Path, within: Path | None = None) -> str | None:
     fd = _open_bound(path, MAX_SYNC_FILE_BYTES, within)
     if fd is None:
         return None
+    try:
+        st = os.fstat(fd)
+        cache_key = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        cache_key = ""
+    if cache_key and cache_key in _HASH_CACHE:
+        os.close(fd)
+        return _HASH_CACHE[cache_key]
     h = hashlib.sha256()
     total = 0
     try:
@@ -479,7 +670,11 @@ def sha256_file(path: Path, within: Path | None = None) -> str | None:
         return None
     finally:
         os.close(fd)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if cache_key:
+        _HASH_CACHE[cache_key] = digest
+        _HASH_CACHE_DIRTY[0] = True
+    return digest
 
 
 def canonical_shell_bytes(path: Path, within: Path | None = None) -> bytes | None:
@@ -560,18 +755,38 @@ def git_env() -> dict[str, str]:
     return env
 
 
-def _drain_capped(pipe: Any, sink: list[bytes], max_bytes: int, overflow: threading.Event) -> None:
+class GitStalled(subprocess.TimeoutExpired):
+    """A network operation made no progress for its stall window."""
+
+
+def _drain_capped(
+    pipe: Any,
+    sink: list[bytes],
+    max_bytes: int,
+    overflow: threading.Event,
+    activity: list[float] | None = None,
+    on_chunk: Any = None,
+) -> None:
     """Read a child pipe to EOF, keeping at most max_bytes and flagging overflow.
 
     Draining continues past the cap (discarding) so the child never blocks on a
-    full pipe; the overflow flag lets the parent kill the process group instead."""
+    full pipe; the overflow flag lets the parent kill the process group instead.
+    Every chunk counts as activity for the stall timeout, and on_chunk sees it
+    (used to turn git's progress meter into panel progress)."""
     kept = 0
     total = 0
     try:
         while True:
-            chunk = pipe.read(65536)
+            chunk = pipe.read1(65536) if hasattr(pipe, "read1") else pipe.read(65536)
             if not chunk:
                 return
+            if activity is not None:
+                activity[0] = time.monotonic()
+            if on_chunk is not None:
+                try:
+                    on_chunk(chunk)
+                except Exception:  # noqa: BLE001 — progress must never break the drain
+                    pass
             total += len(chunk)
             if kept < max_bytes:
                 take = chunk[: max_bytes - kept]
@@ -593,6 +808,9 @@ def run_bounded(
     max_bytes: int = MAX_SUBPROCESS_BYTES,
     disk_root: Path | None = None,
     max_disk_bytes: int | None = None,
+    stall_timeout: float | None = None,
+    on_stderr: Any = None,
+    on_disk: Any = None,
 ) -> subprocess.CompletedProcess[str]:
     """subprocess.run(capture_output=True) with the byte cap enforced WHILE the
     child (git on an untrusted remote, hyprctl, omarchy-shell) is running, not
@@ -604,7 +822,11 @@ def run_bounded(
     while the child runs (packs, loose objects, worktree files and anything a
     helper descendant writes there) and the process group is killed the moment
     it exceeds the budget; a final check after exit makes the bound hard even
-    for a child that finished between two samples."""
+    for a child that finished between two samples.
+
+    With stall_timeout, the child is stopped (GitStalled) only when it has
+    produced no output and grown nothing on disk for that many seconds; the
+    plain timeout stays an absolute ceiling."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
@@ -624,9 +846,16 @@ def run_bounded(
     overflow = threading.Event()
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    activity = [time.monotonic()]
     readers = [
-        threading.Thread(target=_drain_capped, args=(proc.stdout, out_chunks, max_bytes, overflow), daemon=True),
-        threading.Thread(target=_drain_capped, args=(proc.stderr, err_chunks, max_bytes, overflow), daemon=True),
+        threading.Thread(
+            target=_drain_capped, args=(proc.stdout, out_chunks, max_bytes, overflow, activity), daemon=True
+        ),
+        threading.Thread(
+            target=_drain_capped,
+            args=(proc.stderr, err_chunks, max_bytes, overflow, activity, on_stderr),
+            daemon=True,
+        ),
     ]
     for t in readers:
         t.start()
@@ -642,10 +871,23 @@ def run_bounded(
     watcher: threading.Thread | None = None
     if disk_root is not None and max_disk_bytes is not None:
         def watch_disk() -> None:
+            last = -1
             while not watcher_done.is_set():
-                if _tree_disk_usage(disk_root, max_disk_bytes) > max_disk_bytes:
+                used = _tree_disk_usage(disk_root, max_disk_bytes)
+                if used > max_disk_bytes:
                     disk_overflow.set()
                     return
+                if used != last:
+                    # Bytes landing on disk (a partial-clone blob download, a
+                    # checkout) count as progress for the stall timeout.
+                    if last >= 0:
+                        activity[0] = time.monotonic()
+                        if on_disk is not None:
+                            try:
+                                on_disk(used)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    last = used
                 watcher_done.wait(0.25)
 
         watcher = threading.Thread(target=watch_disk, daemon=True)
@@ -675,12 +917,16 @@ def run_bounded(
                 kill_group()
                 proc.wait()
                 break
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            stalled = stall_timeout is not None and now - activity[0] >= stall_timeout
+            if now >= deadline or stalled:
                 kill_group()
                 proc.wait()
                 for t in readers:
                     t.join(timeout=2)
                 close_pipes()
+                if stalled:
+                    raise GitStalled(cmd, stall_timeout)
                 raise subprocess.TimeoutExpired(cmd, timeout)
     finally:
         watcher_done.set()
@@ -705,6 +951,23 @@ def run_bounded(
     return subprocess.CompletedProcess(cmd, returncode, out, err)
 
 
+_GIT_ACTION_WORDS = {
+    "clone": "Downloading the config repo",
+    "fetch": "Checking your config repo for updates",
+    "push": "Uploading to your config repo",
+    "merge": "Bringing in repo updates",
+    "pull": "Bringing in repo updates",
+    "checkout": "Writing repo files",
+}
+
+
+def _git_verb(args: list[str]) -> str:
+    for a in args:
+        if not a.startswith("-") and a not in {"credential.helper"} and "=" not in a:
+            return a
+    return args[0] if args else "git"
+
+
 def run_git(
     repo: Path | None,
     args: list[str],
@@ -712,13 +975,41 @@ def run_git(
     check: bool = False,
     cwd: Path | None = None,
     disk_root: Path | None = None,
+    network: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """disk_root enables the on-disk budget for operations that can grow the
-    clone from untrusted data (clone, fetch, pull, merge, checkout)."""
+    clone from untrusted data (clone, fetch, pull, merge, checkout).
+
+    network=True marks an operation that talks to the remote (or may, like a
+    merge in a partial clone): it reports progress and is stopped only when
+    it stalls, not after a fixed number of seconds."""
     cmd = ["git"]
     if repo is not None:
         cmd += ["-C", str(repo)]
+    # Wallpapers and videos neither compress nor delta well; without this git
+    # spends minutes trying to delta-compress every big file on each push.
+    cmd += ["-c", f"core.bigFileThreshold={BIG_FILE_THRESHOLD}"]
     cmd += args
+    verb = _git_verb(args)
+    label = _GIT_ACTION_WORDS.get(verb, f"git {verb}")
+    on_stderr = None
+    on_disk = None
+    if network:
+        progress(label + "…", phase=verb, force=True)
+        last_meter = [0.0]
+
+        def on_stderr(chunk: bytes) -> None:
+            line = describe_git_progress(label, chunk.decode("utf-8", errors="replace"))
+            if line:
+                last_meter[0] = time.monotonic()
+                progress(line, phase=verb)
+
+        def on_disk(used: int) -> None:
+            # Git is quiet while a partial clone pulls file contents; show
+            # the bytes arriving instead of a frozen percentage.
+            if time.monotonic() - last_meter[0] > 2:
+                progress(f"{label}: {human_bytes(used)} on disk so far", phase=verb)
+
     try:
         result = run_bounded(
             cmd,
@@ -727,12 +1018,80 @@ def run_git(
             cwd=str(cwd) if cwd else None,
             disk_root=disk_root,
             max_disk_bytes=MAX_REPO_DISK_BYTES if disk_root is not None else None,
+            stall_timeout=NETWORK_STALL_SECONDS if network else None,
+            on_stderr=on_stderr,
+            on_disk=on_disk,
         )
+    except GitStalled as exc:
+        if disk_root is not None:
+            clean_git_garbage(disk_root, min_age=0)
+        raise SyncError(
+            f"{label} stopped: nothing arrived from the remote for {NETWORK_STALL_SECONDS} seconds. "
+            "Check the network connection, then press Retry. Partial downloads were cleaned up.",
+            extra={"retryable": True, "stalled": verb},
+        ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise SyncError(f"git {' '.join(args)} timed out after {timeout}s") from exc
+        if disk_root is not None:
+            clean_git_garbage(disk_root, min_age=0)
+        took = f"{int(timeout)} seconds" if timeout < 120 else f"{int(timeout // 60)} minutes"
+        raise SyncError(
+            f"{label} was still running after {took} and was stopped. Press Retry to try again.",
+            extra={"retryable": True},
+        ) from exc
+    if disk_root is not None and "on-disk budget" in (result.stderr or ""):
+        clean_git_garbage(disk_root, min_age=0)
     if check and result.returncode != 0:
         raise SyncError(git_error_message(args, result))
     return result
+
+
+def _clean_paths(paths: list[Path], min_age: float) -> int:
+    freed = 0
+    now = time.time()
+    for path in paths:
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if min_age and now - st.st_mtime < min_age:
+            continue
+        try:
+            if stat.S_ISDIR(st.st_mode):
+                size = _tree_disk_usage(path)
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                size = st.st_blocks * 512
+                path.unlink()
+            freed += size
+        except OSError:
+            continue
+    return freed
+
+
+def clean_git_garbage(repo: Path, min_age: float = GIT_GARBAGE_MIN_AGE_SECONDS) -> int:
+    """Remove what an interrupted git transfer leaves behind: temporary packs
+    and indexes (tmp_pack_*, tmp_idx_*, tmp_rev_*), quarantine directories
+    (incoming-*), and stale lock files that would make the next git command
+    fail with "File exists". Returns the bytes freed. Callers hold the Sync
+    Mesh lock, so no git process of ours is running concurrently; min_age
+    keeps a user's own concurrent git command in a self-managed clone safe."""
+    git_dir = repo / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        return 0
+    objects = git_dir / "objects"
+    candidates: list[Path] = []
+    pack = objects / "pack"
+    if pack.is_dir() and not pack.is_symlink():
+        candidates += [p for p in pack.iterdir() if p.name.startswith(("tmp_pack_", "tmp_idx_", "tmp_rev_", ".tmp-"))]
+    if objects.is_dir() and not objects.is_symlink():
+        candidates += [p for p in objects.iterdir() if p.name.startswith(("incoming-", "tmp_obj_"))]
+    for name in ("index.lock", "HEAD.lock", "ORIG_HEAD.lock", "FETCH_HEAD.lock", "packed-refs.lock", "shallow.lock", "config.lock"):
+        candidates.append(git_dir / name)
+    refs = git_dir / "refs"
+    if refs.is_dir() and not refs.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(refs, followlinks=False):
+            candidates += [Path(dirpath) / f for f in filenames if f.endswith(".lock")]
+    return _clean_paths(candidates, min_age)
 
 
 _URL_CREDENTIALS_RE = re.compile(r"^(https?://)([^/@]+)@(.+)$")
@@ -817,8 +1176,28 @@ def sanitize_url(text: str) -> str:
     return re.sub(r"://([^/@:]+):([^/@]+)@", "://***:***@", re.sub(r"://([^/@:]+)@", "://***@", text))
 
 
+_GIT_NOISE_RE = re.compile(
+    r"^(remote: )?(Enumerating|Counting|Compressing|Receiving|Resolving|Writing|Total|Updating files|"
+    r"Checking out files|Delta compression|Unpacking)\b|^Cloning into|^warning: filtering not recognized|^From |^To |^\s*[0-9a-f]+\.\.[0-9a-f]+"
+)
+
+
+def strip_git_noise(text: str) -> str:
+    """Drop progress meters and chatter so the actual error is what remains."""
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", text or "")]
+    return "\n".join(ln for ln in lines if ln and not _GIT_NOISE_RE.search(ln))
+
+
 def git_error_message(args: list[str], result: subprocess.CompletedProcess[str]) -> str:
-    err = (result.stderr or result.stdout or "").strip()
+    err = strip_git_noise((result.stderr or result.stdout or "").strip())
+    if "on-disk budget" in err:
+        limit_mib = MAX_REPO_DISK_BYTES // MIB
+        return (
+            f"The download was stopped because the config repo grew past its {limit_mib} MiB on-disk budget "
+            "(history included). Partial data was cleaned up. "
+            + raise_limit_hint("max_clone_mib", limit_mib * 2)
+            + ", then press Retry."
+        )
     err = re.sub(r"\s+", " ", err)
     err = sanitize_url(err)
     if "Permission denied" in err or "Could not read from remote" in err:
@@ -1143,7 +1522,15 @@ def is_bundled_path(rel: str) -> bool:
         or rel.startswith("omarchy/branding/")
         or rel.startswith("omarchy/extensions/")
         or rel.startswith("bin/")
+        or is_skill_payload(rel)
     )
+
+
+def is_skill_payload(rel: str) -> bool:
+    """A skill's scripts and config (anything but its Markdown): opt-in only,
+    like plugins, because a skill can run them."""
+    parts = rel.split("/")
+    return len(parts) >= 5 and parts[0] == "ai" and parts[2] == "skills" and not rel.lower().endswith(".md")
 
 
 def is_executable_payload(rel: str) -> bool:
@@ -1192,7 +1579,11 @@ def is_hidden_item(kind: str, item_id: str, hidden_keys: set[str]) -> bool:
     return False
 
 
-def iter_files(root: Path) -> list[Path]:
+def iter_files(root: Path, links: list[Path] | None = None, ignored: list[Path] | None = None) -> list[Path]:
+    """Regular files under root, skipping dot-names, caches and symlinks. With
+    `links`, symlinked files and folders found on the way are collected there
+    so callers can report them instead of dropping them silently; with
+    `ignored`, so are the hidden files and cache or dependency folders."""
     if root.is_symlink() or os.path.islink(root):
         # os.walk(top) descends into a symlinked top directory even with
         # followlinks=False; refuse it so a repo cannot alias a config dir
@@ -1204,6 +1595,18 @@ def iter_files(root: Path) -> list[Path]:
         return [root]
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if links is not None:
+            links.extend(
+                Path(dirpath) / d
+                for d in dirnames
+                if not d.startswith(".") and os.path.islink(os.path.join(dirpath, d))
+            )
+        if ignored is not None:
+            ignored.extend(
+                Path(dirpath) / d
+                for d in dirnames
+                if (d in SKIP_DIR_NAMES or d.startswith(".")) and not os.path.islink(os.path.join(dirpath, d))
+            )
         dirnames[:] = [
             d
             for d in dirnames
@@ -1213,11 +1616,15 @@ def iter_files(root: Path) -> list[Path]:
         ]
         for name in filenames:
             if name.startswith(".") and name not in {MARKER_NAME}:
+                if ignored is not None and not os.path.islink(os.path.join(dirpath, name)):
+                    ignored.append(Path(dirpath) / name)
                 continue
             if is_skipped_file(name):
                 continue
             fpath = Path(dirpath) / name
             if fpath.is_symlink() or os.path.islink(fpath):
+                if links is not None:
+                    links.append(fpath)
                 continue
             out.append(fpath)
     return out
@@ -1279,23 +1686,75 @@ def capture_package_profile(ctx: Context) -> None:
         atomic_write_text(ctx.package_cache / name, "\n".join(values) + ("\n" if values else ""), within=ctx.home)
 
 
-def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
-    items: dict[str, dict[str, Any]] = {}
-    if _tree_disk_usage(repo, MAX_REPO_DISK_BYTES) > MAX_REPO_DISK_BYTES:
+def repo_worktree_bytes(repo: Path, cap: int | None = None) -> int:
+    """Size of the checked-out files only. Git history (.git) is not walked
+    or hashed by the inventory, so it does not count against reading it."""
+    return _tree_disk_usage(repo, cap, skip_top=frozenset({".git"}))
+
+
+def check_repo_size(repo: Path) -> None:
+    used = repo_worktree_bytes(repo, MAX_REPO_DISK_BYTES)
+    if used > MAX_REPO_DISK_BYTES:
         # The clone is budgeted while git writes it; this catches a tree that
         # grew past the budget by any other route before we walk or hash it.
+        limit_mib = MAX_REPO_DISK_BYTES // MIB
+        # Walk once more without the cap so the suggested limit actually fits.
+        actual_mib = max(limit_mib + 1, round(repo_worktree_bytes(repo) / MIB))
+        suggested = max(limit_mib * 2, -(-(actual_mib * 3 // 2) // 256) * 256)
         raise SyncError(
-            f"Linked repo uses more than {MAX_REPO_DISK_BYTES // (1024 * 1024)} MiB on disk; "
-            "refusing to inspect it. Remove large files from the config repo."
+            f"The config repo's files take {actual_mib} MiB on disk (history not counted), "
+            f"above the {limit_mib} MiB storage limit, so Sync Mesh did not read them. "
+            + raise_limit_hint("max_clone_mib", suggested)
+            + ", or move big videos out of the themes.",
+            extra={"limit": "max_clone_mib", "suggested_mib": suggested},
         )
+
+
+def _bin_file_kind(path: Path) -> str:
+    """script (starts with #!), binary (has NUL bytes or an executable
+    header) or text (anything else) for a file in ~/.local/bin."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return "binary"
+    try:
+        head = os.read(fd, 8192)
+    except OSError:
+        return "binary"
+    finally:
+        os.close(fd)
+    if head.startswith(b"#!"):
+        return "script"
+    if b"\0" in head or head.startswith((b"\x7fELF", b"MZ")):
+        return "binary"
+    return "text"
+
+
+def collect_inventory(ctx: Context, repo: Path, skipped: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Every syncable path on either side. With `skipped`, also records each
+    path that was left out and why (too big, a symlink), so a publish can tell
+    the owner exactly what did not travel."""
+    items: dict[str, dict[str, Any]] = {}
+    check_repo_size(repo)
     repo_resolved = repo.resolve()
     home_resolved = ctx.home.resolve()
+    skipped_seen: set[str] = set()
+
+    def skip(rel: str, reason: str, size: int = 0) -> None:
+        if skipped is None or rel in skipped_seen:
+            return
+        skipped_seen.add(rel)
+        skipped.append({"path": rel, "reason": reason, "bytes": size})
 
     def add(rel: str, local: Path, repo_file: Path, group: str, extra: dict[str, Any] | None = None) -> None:
         if not validate_safe_rel_path(rel):
             return
         if rel in items:
             return
+        for side in (local, repo_file):
+            if os.path.islink(side):
+                skip(rel, "it is a symbolic link; links are not copied")
+                return
         if len(items) >= MAX_INVENTORY_FILES:
             # Bound memory during collection itself, not just the final JSON
             # size: a malicious/huge linked repo could otherwise balloon the
@@ -1314,7 +1773,21 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
         except OSError:
             return
         if file_too_large(local, MAX_SYNC_FILE_BYTES) or file_too_large(repo_file, MAX_SYNC_FILE_BYTES):
-            # Not config material; skip rather than hash/copy something huge.
+            # Skip rather than hash/copy something huge, but say so.
+            try:
+                size = max(
+                    local.stat().st_size if local.is_file() else 0,
+                    repo_file.stat().st_size if repo_file.is_file() else 0,
+                )
+            except OSError:
+                size = 0
+            limit_mib = MAX_SYNC_FILE_BYTES // MIB
+            hint = (
+                f"raise the per-file limit up to {MAX_FILE_MIB_CEILING} MiB in settings"
+                if limit_mib < MAX_FILE_MIB_CEILING
+                else "GitHub rejects files over 100 MB; compress or shorten it"
+            )
+            skip(rel, f"{human_bytes(size)} is over the {limit_mib} MiB per-file limit ({hint})", size)
             return
         local_regular = local.is_file() and not local.is_symlink() and not os.path.islink(local)
         repo_regular = repo_file.is_file() and not repo_file.is_symlink() and not os.path.islink(repo_file)
@@ -1333,6 +1806,14 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
         }
         if extra:
             items[rel].update(extra)
+
+    def local_tree(root: Path, prefix: str) -> list[Path]:
+        """iter_files on a local tree, reporting symlinks inside it."""
+        links: list[Path] = [] if skipped is not None else None  # type: ignore[assignment]
+        found = iter_files(root, links=links)
+        for link in links or []:
+            skip(prefix + rel_posix(link, root), "it is a symbolic link; links are not copied")
+        return found
 
     hypr_names: set[str] = set()
     repo_hypr = repo / "hypr"
@@ -1355,7 +1836,7 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
         rels: set[str] = set()
         for p in iter_files(repo_sub):
             rels.add(rel_posix(p, repo))
-        for p in iter_files(local_sub):
+        for p in local_tree(local_sub, f"omarchy/{sub}/"):
             rels.add(f"omarchy/{sub}/" + rel_posix(p, local_sub))
         for rel in sorted(rels):
             add(rel, ctx.home / ".config" / rel, repo / rel, "omarchy")
@@ -1384,6 +1865,11 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
             for p in ctx.config_plugins.iterdir()
             if p.is_dir() and not p.name.startswith(".") and p.name != PLUGIN_ID
         )
+        if (ctx.config_plugins / PLUGIN_ID).is_dir():
+            skip(
+                f"plugins/{PLUGIN_ID}/",
+                "Sync Mesh never copies itself; install it on each machine with omarchy plugin add",
+            )
     for plugin_id in sorted(plugin_ids):
         if plugin_id == PLUGIN_ID:
             continue
@@ -1392,7 +1878,7 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
         rels = set()
         for p in iter_files(repo_plugin):
             rels.add(rel_posix(p, repo))
-        for p in iter_files(local_plugin):
+        for p in local_tree(local_plugin, f"plugins/{plugin_id}/"):
             rels.add(f"plugins/{plugin_id}/" + rel_posix(p, local_plugin))
         git_managed = (local_plugin / ".git").exists()
         for rel in sorted(rels):
@@ -1412,26 +1898,72 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
     for rel in PACKAGE_RELS:
         add(rel, ctx.package_cache / Path(rel).name, repo / rel, "apps")
 
-    # Only instruction/configuration Markdown, never sessions, plans or credentials.
+    # Instruction Markdown at the top of each AI folder, Markdown in agents,
+    # commands, rules and memories, and whole skill folders (their scripts and
+    # config travel with them). Never sessions, plans or credentials: those
+    # live outside these folders, and hidden files inside them stay here.
     for root in AI_ROOTS:
         local_root = ctx.home / root
         repo_root = repo / "ai" / root[1:]
+        prefix = f"ai/{root[1:]}/"
         rels: set[str] = set()
         for base in (local_root, repo_root):
+            is_local = base == local_root
             if base.is_dir() and not base.is_symlink():
                 rels.update(p.name for p in base.glob("*.md") if p.is_file() and not p.is_symlink())
             for directory in AI_DIRS:
-                rels.update(rel_posix(p, base) for p in iter_files(base / directory) if p.suffix.lower() == ".md")
+                links: list[Path] | None = [] if (is_local and skipped is not None) else None
+                ignored: list[Path] | None = [] if (is_local and skipped is not None) else None
+                for p in iter_files(base / directory, links=links, ignored=ignored):
+                    rel = rel_posix(p, base)
+                    if directory == "skills" or p.suffix.lower() == ".md":
+                        rels.add(rel)
+                    elif is_local:
+                        skip(prefix + rel, f"only Markdown is synced from {directory}/; skills travel whole")
+                for link in links or []:
+                    skip(prefix + rel_posix(link, base), "it is a symbolic link; links are not copied")
+                for hidden in ignored or []:
+                    rel = rel_posix(hidden, base)
+                    if hidden.is_dir():
+                        reason = (
+                            "a hidden folder; hidden files are not copied"
+                            if hidden.name.startswith(".")
+                            else "a dependency or cache folder; rebuild it on each machine"
+                        )
+                        skip(prefix + rel + "/", reason)
+                    else:
+                        skip(prefix + rel, "a hidden file; hidden files are not copied (they often hold secrets)")
         for rel in sorted(rels):
-            name = f"ai/{root[1:]}/{rel}"
-            add(name, local_root / rel, repo_root / rel, "ai")
+            add(prefix + rel, local_root / rel, repo_root / rel, "ai")
 
+    # Helper scripts: whatever the repo has, plus every script in
+    # ~/.local/bin. Compiled programs, links and folders are listed, not sent.
     bin_names: set[str] = set()
     repo_bin = repo / "bin"
     if repo_bin.is_dir():
         bin_names.update(p.name for p in repo_bin.iterdir() if p.is_file() and not is_skipped_file(p.name))
+    local_bin = ctx.local_bin
+    if local_bin.is_dir() and not local_bin.is_symlink():
+        for p in sorted(local_bin.iterdir()):
+            name = p.name
+            if name in bin_names or is_skipped_file(name):
+                continue
+            if os.path.islink(p):
+                skip(f"bin/{name}", "it is a symbolic link; links are not copied")
+            elif p.is_dir():
+                skip(f"bin/{name}/", "a folder; only scripts directly in ~/.local/bin are synced")
+            elif name.startswith("."):
+                skip(f"bin/{name}", "a hidden file; hidden files are not copied (they often hold secrets)")
+            elif p.is_file():
+                kind = _bin_file_kind(p)
+                if kind == "script":
+                    bin_names.add(name)
+                elif kind == "binary":
+                    skip(f"bin/{name}", "a compiled program, not a script; install it on each machine")
+                else:
+                    skip(f"bin/{name}", "a plain file without a #! line, so not a script; only scripts are synced")
     for name in sorted(bin_names):
-        add(f"bin/{name}", ctx.local_bin / name, repo_bin / name, "bin")
+        add(f"bin/{name}", local_bin / name, repo_bin / name, "bin")
 
     local_theme = ctx.theme_name_path
     repo_theme = repo / THEME_REL
@@ -1449,13 +1981,18 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
         slugs.update(p.name for p in repo_themes.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
     for slug in sorted(slugs):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug or ""):
+            if slug and (ctx.user_themes / slug).is_dir():
+                skip(
+                    f"omarchy/themes/{slug}/",
+                    "theme folder name is not lowercase letters, digits and dashes; rename it to sync it",
+                )
             continue
         repo_overlay = repo_themes / slug
         local_overlay = ctx.user_themes / slug
         rels: set[str] = set()
         for p in iter_theme_files(repo_overlay):
             rels.add(rel_posix(p, repo))
-        for p in iter_theme_files(local_overlay):
+        for p in local_tree(local_overlay, f"omarchy/themes/{slug}/"):
             rels.add(f"omarchy/themes/{slug}/" + rel_posix(p, local_overlay))
         for rel in sorted(rels):
             add(rel, ctx.home / ".config" / rel, repo / rel, "theme")
@@ -2154,6 +2691,331 @@ def file_bundles(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+AI_TOOL_NAMES = {"claude": "Claude", "codex": "Codex", "agents": "Agents", "gemini": "Gemini", "hermes": "Hermes"}
+CATEGORY_ORDER = (
+    "plugins",
+    "themes",
+    "ai",
+    "shortcuts",
+    "hyprland",
+    "shell",
+    "terminals",
+    "apps",
+    "hooks",
+    "scripts",
+    "display",
+    "other",
+)
+CATEGORY_TITLES = {
+    "plugins": "Plugins",
+    "themes": "Themes",
+    "ai": "AI skills, agents and instructions",
+    "shortcuts": "Keyboard shortcuts",
+    "hyprland": "Hyprland settings",
+    "shell": "Shell and bar",
+    "terminals": "Terminals",
+    "apps": "Application lists",
+    "hooks": "Hooks",
+    "scripts": "Helper scripts",
+    "display": "Display layout (this machine only)",
+    "other": "Other",
+}
+TERMINAL_NAMES = {
+    "terminals/alacritty.toml": "Alacritty",
+    "terminals/ghostty.config": "Ghostty",
+    "terminals/kitty.conf": "Kitty",
+    "terminals/foot.ini": "Foot",
+}
+PACKAGE_NAMES = {
+    "packages/pacman.txt": "Arch packages",
+    "packages/aur.txt": "AUR packages",
+    "packages/flatpak.txt": "Flatpak apps",
+}
+VIDEO_SUFFIXES = (".mp4", ".webm", ".mkv", ".mov", ".gif")
+
+
+def catalogue_key(rel: str) -> tuple[str, str, str]:
+    """(entry id, category, display name) for the catalogue entry a path belongs to."""
+    parts = rel.split("/")
+    if rel.startswith("plugins/") and len(parts) >= 3:
+        return "plugin:" + parts[1], "plugins", parts[1]
+    if rel == THEME_REL:
+        return "active-theme", "themes", "Active theme"
+    if rel.startswith("omarchy/themes/") and len(parts) >= 4:
+        return "theme:" + parts[2], "themes", theme_display_name(parts[2])
+    if rel.startswith("ai/") and len(parts) >= 3:
+        tool = AI_TOOL_NAMES.get(parts[1], parts[1].title())
+        if len(parts) >= 4 and parts[2] in AI_DIRS:
+            name = parts[3][:-3] if len(parts) == 4 and parts[3].endswith(".md") else parts[3]
+            kind = parts[2][:-1] if parts[2].endswith("s") else parts[2]
+            return f"ai:{parts[1]}/{parts[2]}/{name}", "ai", f"{tool} {kind}: {name}"
+        return f"ai:{parts[1]}/instructions", "ai", f"{tool} instructions"
+    if rel == "hypr/bindings.lua":
+        return "file:" + rel, "shortcuts", "All shortcuts (whole bindings.lua)"
+    if rel in MACHINE_LOCAL_PATHS:
+        return "file:" + rel, "display", FILE_SUMMARIES.get(rel, rel)
+    if rel.startswith("hypr/"):
+        return "file:" + rel, "hyprland", FILE_SUMMARIES.get(rel, Path(rel).name)
+    if rel in {"omarchy/shell.json", "omarchy/shell.toml"}:
+        return "file:" + rel, "shell", FILE_SUMMARIES.get(rel, rel)
+    if rel.startswith("omarchy/branding/"):
+        return "branding", "shell", "Branding text"
+    if rel.startswith("omarchy/extensions/"):
+        return "extensions", "shell", "Menu extensions"
+    if rel.startswith("omarchy/agents/"):
+        return "omarchy-agents", "ai", "Omarchy agent helpers"
+    if rel.startswith("terminals/"):
+        return "file:" + rel, "terminals", TERMINAL_NAMES.get(rel, Path(rel).name)
+    if rel.startswith("packages/"):
+        return "file:" + rel, "apps", PACKAGE_NAMES.get(rel, Path(rel).name)
+    if rel.startswith("omarchy/hooks/") and len(parts) >= 4:
+        event = parts[2][:-2] if parts[2].endswith(".d") else parts[2]
+        return "hooks:" + event, "hooks", f"{event} hooks"
+    if rel.startswith("bin/") and len(parts) == 2:
+        return "bin:" + parts[1], "scripts", parts[1]
+    return "file:" + rel, "other", rel
+
+
+ENTRY_STATE_LABELS = {
+    "same": "Same here",
+    "new": "New on this machine if applied",
+    "update": "Repo has a newer version",
+    "changed-here": "Changed on this machine",
+    "only-here": "Only on this machine",
+    "conflict": "Changed on both sides",
+    "removed-in-repo": "Deleted in the repo",
+    "removed-here": "Deleted on this machine",
+    "not-picked": "In the repo, not picked for this machine",
+}
+
+
+def _file_size(path: str) -> int:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
+def _entry_state(rows: list[dict[str, Any]]) -> str:
+    changed = [r for r in rows if r.get("status") not in {"identical", "machine"}]
+    in_repo = any(r.get("repo_exists") for r in rows)
+    here = any(r.get("local_exists") for r in rows)
+    if not changed:
+        return "same" if (in_repo or here) else "same"
+    statuses = [str(r.get("status")) for r in changed]
+    rolled = _rollup_statuses(statuses) or "differs"
+    if all(r.get("removal") for r in changed):
+        return "removed-in-repo" if rolled in {"repo", "added-repo"} else "removed-here"
+    if rolled == "both":
+        return "conflict"
+    if not in_repo:
+        return "only-here"
+    if not here:
+        if all(r.get("not_picked") for r in changed):
+            return "not-picked"
+        return "new"
+    if rolled in {"local", "added-local"}:
+        return "changed-here"
+    return "update"
+
+
+def build_catalogue(
+    ctx: Context,
+    repo: Path,
+    files: list[dict[str, Any]],
+    shortcuts: list[dict[str, Any]],
+    hidden_keys: set[str],
+) -> dict[str, Any]:
+    """Everything in the repo and on this machine as items a person can pick
+    one by one: each plugin, each theme, each AI skill/agent, each shortcut,
+    each terminal, each package list. Every entry carries the exact files an
+    apply or publish of that entry would touch, so choosing it changes those
+    files and nothing else."""
+    groups: dict[str, dict[str, Any]] = {}
+    for item in files:
+        rel = str(item.get("path") or "")
+        if not rel or rel.startswith(f"plugins/{PLUGIN_ID}/"):
+            continue
+        entry_id, category, name = catalogue_key(rel)
+        g = groups.setdefault(entry_id, {"id": entry_id, "category": category, "name": name, "rows": []})
+        g["rows"].append(item)
+
+    entries: list[dict[str, Any]] = []
+    repo_slug = read_theme_slug(repo / THEME_REL, within=repo)
+    local_slug = read_theme_slug(ctx.theme_name_path, within=ctx.home)
+    for entry_id, g in groups.items():
+        rows = g["rows"]
+        changed = [r for r in rows if r.get("status") not in {"identical", "machine"}]
+        apply_files = sorted(
+            r["path"]
+            for r in changed
+            if (r.get("repo_exists") or (r.get("removal") and r.get("status") == "repo"))
+            and not (g["category"] == "themes" and is_executable_payload(r["path"]))
+        )
+        publish_files = sorted(
+            r["path"]
+            for r in changed
+            if r.get("local_exists") or (r.get("removal") and r.get("status") == "local")
+        )
+        repo_bytes = sum(_file_size(r["repo_path"]) for r in rows if r.get("repo_exists"))
+        local_bytes = sum(_file_size(r["local_path"]) for r in rows if r.get("local_exists"))
+        n_repo = sum(1 for r in rows if r.get("repo_exists"))
+        n_local = sum(1 for r in rows if r.get("local_exists"))
+        state = _entry_state(rows)
+        name = g["name"]
+        detail_bits: list[str] = []
+        if entry_id.startswith("plugin:"):
+            pid = entry_id[7:]
+            manifest = load_json(repo / "plugins" / pid / "manifest.json", default=None, within=repo) or load_json(
+                ctx.config_plugins / pid / "manifest.json", default=None, within=ctx.home
+            )
+            if isinstance(manifest, dict):
+                name = str(manifest.get("name") or name)
+                if manifest.get("version"):
+                    detail_bits.append("v" + str(manifest.get("version")))
+                if manifest.get("description"):
+                    detail_bits.append(str(manifest.get("description"))[:120])
+        theme_names: dict[str, str] = {}
+        if entry_id == "active-theme":
+            theme_names = {
+                "theme_repo": theme_display_name(repo_slug or local_slug) or "—",
+                "theme_here": theme_display_name(local_slug) if repo_slug and local_slug and repo_slug != local_slug else "",
+            }
+            if repo_slug and local_slug and repo_slug != local_slug:
+                name = f"Active theme: {theme_display_name(repo_slug)} (here: {theme_display_name(local_slug)})"
+            else:
+                name = f"Active theme: {theme_display_name(repo_slug or local_slug) or '—'}"
+        size_n = n_repo or n_local
+        size_b = repo_bytes or local_bytes
+        if entry_id != "active-theme":
+            detail_bits.append(f"{size_n} file{'s' if size_n != 1 else ''} · {human_bytes(size_b)}")
+        if g["category"] == "themes" and entry_id.startswith("theme:"):
+            videos = sum(1 for r in rows if r["path"].lower().endswith(VIDEO_SUFFIXES))
+            if videos:
+                detail_bits.append(f"{videos} video{'s' if videos != 1 else ''}")
+            if entry_id[6:] == repo_slug:
+                detail_bits.append("active in the repo")
+        portable = all(r.get("portable", True) for r in rows)
+        hidden = bool(changed) and all(r.get("hidden") for r in changed)
+        runs_code = (
+            g["category"] in {"plugins", "hooks", "scripts"}
+            or entry_id in {"extensions", "omarchy-agents"}
+            or any(is_skill_payload(r["path"]) for r in rows)
+        )
+        entries.append(
+            {
+                "id": entry_id,
+                "kind": "files",
+                "category": g["category"],
+                "name": name,
+                "detail": " · ".join(detail_bits),
+                "state": state,
+                "state_label": ENTRY_STATE_LABELS.get(state, state),
+                "in_repo": n_repo > 0,
+                "on_machine": n_local > 0,
+                "apply_files": apply_files,
+                "publish_files": publish_files,
+                "can_apply": bool(apply_files),
+                "can_publish": bool(publish_files),
+                "repo_bytes": repo_bytes,
+                "local_bytes": local_bytes,
+                "files": len(rows),
+                "runs_code": runs_code,
+                "machine_specific": not portable,
+                "hidden": hidden,
+                **theme_names,
+            }
+        )
+    for sc in shortcuts:
+        status = str(sc.get("status") or "")
+        state = {
+            "added-repo": "new",
+            "repo": "update",
+            "added-local": "only-here",
+            "local": "changed-here",
+            "both": "conflict",
+        }.get(status, "update")
+        can_apply = bool(sc.get("repo_raw"))
+        can_publish = bool(sc.get("local_raw"))
+        entries.append(
+            {
+                "id": "shortcut:" + str(sc.get("keys")),
+                "kind": "shortcut",
+                "keys": sc.get("keys"),
+                "category": "shortcuts",
+                "name": f"{sc.get('keys')} — {sc.get('label')}",
+                "detail": str(sc.get("detail") or ""),
+                "state": state,
+                "state_label": ENTRY_STATE_LABELS.get(state, state),
+                "in_repo": can_apply,
+                "on_machine": can_publish,
+                "apply_files": [],
+                "publish_files": [],
+                "can_apply": can_apply,
+                "can_publish": can_publish,
+                "repo_bytes": 0,
+                "local_bytes": 0,
+                "files": 0,
+                "runs_code": False,
+                "machine_specific": False,
+                "hidden": bool(sc.get("hidden")),
+            }
+        )
+    order = {c: i for i, c in enumerate(CATEGORY_ORDER)}
+    entries.sort(key=lambda e: (order.get(e["category"], 99), e["kind"] != "files", e["name"].lower()))
+    categories = []
+    for cat in CATEGORY_ORDER:
+        mine = [e for e in entries if e["category"] == cat]
+        if not mine:
+            continue
+        categories.append(
+            {
+                "id": cat,
+                "title": CATEGORY_TITLES[cat],
+                "count": len(mine),
+                "in_repo": sum(1 for e in mine if e["in_repo"]),
+                "to_apply": sum(1 for e in mine if e["can_apply"]),
+                "not_picked": sum(1 for e in mine if e["state"] == "not-picked"),
+                "to_publish": sum(1 for e in mine if e["can_publish"]),
+            }
+        )
+    return {"entries": entries, "categories": categories}
+
+
+def resolve_catalogue_items(
+    catalogue: dict[str, Any], item_ids: list[str], direction: str
+) -> tuple[set[str], list[str], bool]:
+    """Turn picked catalogue ids into the exact files and shortcut keys to sync.
+    Unknown ids, or ids with nothing to do in this direction, are an error:
+    a typo must not silently sync less (or more) than the owner picked."""
+    by_id = {e["id"]: e for e in catalogue.get("entries") or []}
+    files: set[str] = set()
+    keys: list[str] = []
+    include_machine = False
+    unknown = [i for i in item_ids if i not in by_id]
+    if unknown:
+        raise SyncError(
+            "Not in the catalogue: " + ", ".join(unknown[:5]) + ". Run `config_sync.py catalogue` to list item ids.",
+            extra={"unknown_items": unknown},
+        )
+    for item_id in item_ids:
+        e = by_id[item_id]
+        if e["kind"] == "shortcut":
+            if (direction == "apply" and e["can_apply"]) or (direction == "publish" and e["can_publish"]):
+                keys.append(str(e["keys"]))
+            continue
+        chosen = e["apply_files"] if direction == "apply" else e["publish_files"]
+        files.update(chosen)
+        if e.get("machine_specific") and chosen:
+            include_machine = True
+    return files, keys, include_machine
+
+
+def category_of_path(rel: str) -> str:
+    return catalogue_key(rel)[1]
+
+
 def plugin_id_from_path(rel: str) -> str:
     if not rel.startswith("plugins/"):
         return ""
@@ -2176,10 +3038,16 @@ def expand_plugin_paths(files: list[dict[str, Any]], plugin_ids: list[str], dire
     return out
 
 
-def expand_theme_paths(files: list[dict[str, Any]], direction: str) -> set[str]:
+def expand_theme_paths(files: list[dict[str, Any]], direction: str, slug: str | None = None) -> set[str]:
+    """Files that make the active theme work: theme.name plus that one theme's
+    folder. Other themes are separate catalogue items and are never pulled in
+    by choosing the active theme."""
     out: set[str] = set()
     for item in files:
         if item.get("group") != "theme":
+            continue
+        rel = str(item.get("path") or "")
+        if slug is not None and rel != THEME_REL and not rel.startswith(f"omarchy/themes/{slug}/"):
             continue
         if direction == "apply" and item.get("repo_exists"):
             # The theme checkbox must not smuggle runnable code onto the
@@ -2355,7 +3223,7 @@ def git_status_fields(repo: Path, fetch_error: str | None = None) -> dict[str, A
     conflicts = []
     merge_head = repo / ".git" / "MERGE_HEAD"
     if merge_head.exists() or (repo / ".git" / "rebase-merge").exists() or (repo / ".git" / "rebase-apply").exists():
-        unmerged = git_out(repo, "diff", "--name-only", "--diff-filter=U")
+        unmerged = "\n".join(p for p in git_out(repo, "diff", "-z", "--name-only", "--diff-filter=U").split("\0") if p)
         conflicts = [line for line in unmerged.splitlines() if line.strip()]
     remotes = git_out(repo, "remote", "get-url", "origin")
     return {
@@ -2393,7 +3261,7 @@ def integrate_remote(repo: Path, git_fields: dict[str, Any]) -> dict[str, Any]:
         args = ["merge", "--no-edit", target]
     else:
         args = ["merge", "--ff-only", target]
-    result = run_git(repo, args, timeout=40, disk_root=repo)
+    result = run_git(repo, args, timeout=MERGE_TIMEOUT, disk_root=repo, network=True)
     if result.returncode == 0:
         return git_status_fields(repo, git_fields.get("fetch_error"))
     fresh = git_status_fields(repo, git_fields.get("fetch_error"))
@@ -2406,11 +3274,33 @@ def integrate_remote(repo: Path, git_fields: dict[str, Any]) -> dict[str, Any]:
     return git_fields
 
 
-def fetch_repo(repo: Path) -> str | None:
-    result = run_git(repo, ["fetch", "--prune", "origin"], timeout=FETCH_TIMEOUT, disk_root=repo)
+_GARBAGE_FREED = [0]
+
+
+def fetch_repo(repo: Path, managed: bool = False) -> str | None:
+    """Fetch origin with progress and a stall timeout instead of a fixed one.
+
+    In the plugin-managed clone the fetch is blob-less (a partial clone): only
+    commits and folder listings come down here, and file contents arrive when
+    a merge or checkout needs them. A theme repo with hundreds of MB of
+    wallpaper history then fetches in seconds and the clone does not carry old
+    versions of every video. A user's own checkout is never converted."""
+    _GARBAGE_FREED[0] += clean_git_garbage(repo)
+    args = ["fetch", "--prune", "--progress"]
+    if managed:
+        args.append("--filter=blob:none")
+    args.append("origin")
+    result = run_git(repo, args, timeout=FETCH_TIMEOUT, disk_root=repo, network=True)
     if result.returncode != 0:
         return git_error_message(["fetch"], result)
     return None
+
+
+def is_managed_clone(ctx: Context, repo: Path) -> bool:
+    try:
+        return repo.resolve() == ctx.default_clone.resolve()
+    except OSError:
+        return False
 
 
 def default_apply_status(status: str) -> bool:
@@ -2421,9 +3311,12 @@ def default_publish_status(status: str) -> bool:
     return status in {"local", "added-local", "differs"}
 
 
-def annotate_diff(ctx: Context, repo: Path, state: dict[str, Any]) -> dict[str, Any]:
+def annotate_diff(
+    ctx: Context, repo: Path, state: dict[str, Any], skipped: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     stored = state.get("file_hashes") or {}
     hidden_keys = set(state.get("hidden") or [])
+    progress("Comparing this machine with the repo…", phase="scan", force=True)
     files = []
     counts = {
         "identical": 0,
@@ -2436,14 +3329,24 @@ def annotate_diff(ctx: Context, repo: Path, state: dict[str, Any]) -> dict[str, 
         "machine": 0,
         "changed": 0,
         "hidden": 0,
+        "not-picked": 0,
     }
-    for item in collect_inventory(ctx, repo):
+    if skipped is None:
+        skipped = []
+    known_at_baseline = baseline_paths(repo, state) if stored else None
+    for item in collect_inventory(ctx, repo, skipped=skipped):
         status = classify_file(item, stored.get(item["path"]))
         item["status"] = status
         item["hidden"] = is_hidden_item("f", item["path"], hidden_keys)
+        # Already in the repo the last time this machine synced, yet never
+        # brought here: the person left it out, so it is not news.
+        item["not_picked"] = bool(
+            status == "added-repo" and known_at_baseline is not None and item["path"] in known_at_baseline
+        )
         plugin_id = plugin_id_from_path(item["path"])
         item["default_apply"] = (
             default_apply_status(status)
+            and not item["not_picked"]
             and item["portable"]
             and item["repo_exists"]
             and not item.get("git_managed")
@@ -2472,13 +3375,15 @@ def annotate_diff(ctx: Context, repo: Path, state: dict[str, Any]) -> dict[str, 
             item["changes"] = changes
             if sem_summary:
                 item["summary"] = sem_summary
-            if not item["hidden"]:
+            if not item["hidden"] and not item["not_picked"]:
                 counts["changed"] += 1
         else:
             item["preview"] = ""
             item["semantic_summary"] = ""
             item["changes"] = []
-        if not item["hidden"]:
+        if item["not_picked"] and not item["hidden"]:
+            counts["not-picked"] = counts.get("not-picked", 0) + 1
+        elif not item["hidden"]:
             counts[status] = counts.get(status, 0) + 1
         elif status not in {"identical", "machine"}:
             counts["hidden"] = counts.get("hidden", 0) + 1
@@ -2545,7 +3450,119 @@ def annotate_diff(ctx: Context, repo: Path, state: dict[str, Any]) -> dict[str, 
         "bundles": bundles,
         "theme": theme_diff,
         "hidden": list(hidden_keys),
+        "catalogue": build_catalogue(ctx, repo, files, shortcuts, hidden_keys),
+        "skipped": skipped,
     }
+
+
+def build_report(
+    direction: str,
+    done_paths: list[str],
+    diff: dict[str, Any],
+    left_out: list[dict[str, Any]],
+    shortcut_keys: list[str] | None = None,
+    preview: bool = False,
+) -> dict[str, Any]:
+    """What an apply or publish moved, grouped the way the catalogue is, and
+    what it left out with the reason, for the panel's result card and the CLI.
+    A preview (dry run) measures the side the files would come from."""
+    by_path = {f["path"]: f for f in diff.get("files") or []}
+    groups: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    for rel in done_paths:
+        entry_id, category, name = catalogue_key(rel)
+        f = by_path.get(rel) or {}
+        dest_key = "repo_path" if direction == "publish" else "local_path"
+        source_key = "local_path" if direction == "publish" else "repo_path"
+        size = _file_size(f.get(source_key if preview else dest_key) or "")
+        total_bytes += size
+        g = groups.setdefault(
+            category, {"category": category, "title": CATEGORY_TITLES.get(category, category), "files": 0, "bytes": 0, "items": []}
+        )
+        g["files"] += 1
+        g["bytes"] += size
+        label = theme_display_name(entry_id[6:]) if entry_id.startswith("theme:") else name
+        if entry_id.startswith("plugin:"):
+            label = entry_id[7:]
+        if label not in g["items"]:
+            g["items"].append(label)
+    if shortcut_keys:
+        g = groups.setdefault(
+            "shortcuts", {"category": "shortcuts", "title": CATEGORY_TITLES["shortcuts"], "files": 0, "bytes": 0, "items": []}
+        )
+        for k in shortcut_keys:
+            if k not in g["items"]:
+                g["items"].append(k)
+    order = {c: i for i, c in enumerate(CATEGORY_ORDER)}
+    moved = sorted(groups.values(), key=lambda g: order.get(g["category"], 99))
+    unchanged = sum(1 for f in diff.get("files") or [] if f.get("status") == "identical")
+    return {
+        "direction": direction,
+        "moved": moved,
+        "files": len(done_paths),
+        "bytes": total_bytes,
+        "unchanged_files": unchanged,
+        "left_out": left_out[:200],
+        "left_out_count": len(left_out),
+    }
+
+
+HELD_BACK_UNSYNCED = (
+    "the repo has a different version and this machine has not synced it before, "
+    "so Send did not replace it; pick a side in Choose items"
+)
+HELD_BACK_REPO_NEWER = "the repo has a newer version from another machine; receive it, or pick a side in Choose items"
+
+
+def full_send_outgoing() -> set[str]:
+    """What Send this machine overwrites in the repo. Never a file that only
+    differs with no common history (a never-synced machine's own copy): the
+    repo stays the source of truth until the owner picks a side."""
+    return {"local", "added-local", "both"}
+
+
+def publish_left_out(
+    diff: dict[str, Any], chosen_paths: set[str], include_machine: bool, full_send: bool = False
+) -> list[dict[str, Any]]:
+    """Local changes a publish did not send because of a rule, not a choice.
+    After a full Send it also names what the repo kept because it is newer or
+    because this machine never synced it."""
+    out = list(diff.get("skipped") or [])
+    if full_send:
+        for f in diff.get("files") or []:
+            if f["path"] in chosen_paths or f.get("hidden") or not (f.get("local_exists") and f.get("repo_exists")):
+                continue
+            if not (f.get("portable", True) or include_machine) or f.get("local_hash") == f.get("repo_hash"):
+                continue
+            if f.get("status") == "differs":
+                out.append({"path": f["path"], "reason": HELD_BACK_UNSYNCED, "bytes": 0})
+            elif f.get("status") == "repo":
+                out.append({"path": f["path"], "reason": HELD_BACK_REPO_NEWER, "bytes": 0})
+        for sc in diff.get("shortcuts") or []:
+            if sc.get("hidden"):
+                continue
+            label = "hypr/bindings.lua: " + str(sc.get("keys") or "")
+            if sc.get("status") == "differs":
+                out.append({"path": label, "reason": HELD_BACK_UNSYNCED, "bytes": 0})
+            elif sc.get("status") == "repo":
+                out.append({"path": label, "reason": HELD_BACK_REPO_NEWER, "bytes": 0})
+    for f in diff.get("files") or []:
+        if f["path"] in chosen_paths or not f.get("local_exists"):
+            continue
+        differs_machine = f.get("status") == "machine" and f.get("local_hash") != f.get("repo_hash")
+        if f.get("status") not in {"local", "added-local", "differs", "both"} and not differs_machine:
+            continue
+        if f.get("hidden"):
+            out.append({"path": f["path"], "reason": "you chose to ignore it (Hidden list)", "bytes": 0})
+        elif not f.get("portable", True) and not include_machine:
+            out.append(
+                {
+                    "path": f["path"],
+                    "reason": "display layout is machine-specific; tick Display layout in Choose items to send it",
+                    "bytes": 0,
+                }
+            )
+    return out
 
 
 def drop_bindings_file_without_shortcut_diffs(
@@ -2579,6 +3596,112 @@ def drop_bindings_file_without_shortcut_diffs(
         return
 
 
+def baseline_paths(repo: Path, state: dict[str, Any]) -> set[str] | None:
+    """Paths the repo held when this machine last synced with it: at the
+    commit it last applied or sent, or, for state written before that was
+    recorded, the commit in place when it last published. None when no such
+    commit can be found, so every repo-only item then counts as new."""
+    commits: list[str] = []
+    for key in ("baseline_commit", "last_applied_commit"):
+        c = str(state.get(key) or "").strip()
+        if c and c not in commits:
+            commits.append(c)
+    if state.get("last_publish_at"):
+        c = git_out(repo, "rev-list", "-1", "--before=" + str(state["last_publish_at"]), "HEAD")
+        if c and c not in commits:
+            commits.append(c)
+    found: set[str] | None = None
+    for c in commits:
+        # -z: names come back raw, NUL-separated. Without it git quotes and
+        # octal-escapes non-ASCII names ("guia de a\303\247\303\243o.txt"), and
+        # they never match the paths on disk.
+        listing = git_out(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", c, timeout=30)
+        if listing:
+            found = (found or set()) | {p for p in listing.split("\0") if p}
+    return found
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def sync_reason(
+    sync_state: str,
+    git_fields: dict[str, Any],
+    diff: dict[str, Any],
+    state: dict[str, Any],
+) -> str:
+    """One plain sentence on why the status says what it says, so the label
+    never contradicts ahead/behind without an explanation."""
+    counts = diff.get("counts") or {}
+    head = str(git_fields.get("head") or "")
+    ahead = int(git_fields.get("ahead") or 0)
+    behind = int(git_fields.get("behind") or 0)
+    last_applied = str(state.get("last_applied_commit") or "")[:7]
+    visible = [f for f in diff.get("files") or [] if not f.get("hidden")]
+
+    def names(statuses: set[str]) -> str:
+        paths = [f["path"] for f in visible if f.get("status") in statuses and not f.get("not_picked")]
+        shown = ", ".join(paths[:3])
+        return shown + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
+
+    not_picked = int(counts.get("not-picked") or 0)
+    them = "it" if not_picked == 1 else "them"
+    left_note = (
+        f" {_plural(not_picked, 'file')} in the repo {'is' if not_picked == 1 else 'are'} not on this machine "
+        f"because you did not pick {them}; tick {them} in Choose to bring {them} here."
+        if not_picked
+        else ""
+    )
+    newer = int(counts.get("repo") or 0)
+    new = int(counts.get("added-repo") or 0)
+    local_n = int(counts.get("local") or 0) + int(counts.get("added-local") or 0)
+    if sync_state == "in-sync":
+        return f"This machine matches the repo at {head}." + left_note if head else "This machine matches the repo." + left_note
+    if sync_state == "conflicts":
+        return f"Git could not merge {_plural(len(git_fields.get('conflicts') or []), 'file')}. Pick a side for each in Choose."
+    if sync_state == "remote-ahead":
+        if behind:
+            return f"Origin has {_plural(behind, 'commit')} this clone has not merged yet. Refresh to take them."
+        bits = []
+        if newer:
+            bits.append(f"{_plural(newer, 'file')} changed in the repo since this machine last synced")
+        if new:
+            bits.append(f"{_plural(new, 'file')} {'is' if new == 1 else 'are'} new in the repo")
+        since = f" (last applied here: {last_applied})" if last_applied and last_applied != head else ""
+        return (
+            f"The clone is at {head}, the same commit as origin, but "
+            + " and ".join(bits or ["the repo has files this machine has not taken"])
+            + since
+            + f": {names({'repo', 'added-repo'})}. Apply them from Choose."
+            + left_note
+        )
+    if sync_state == "local-ahead":
+        if ahead:
+            return f"The clone has {_plural(ahead, 'commit')} not pushed to origin yet. Send to push them."
+        if local_n:
+            return (
+                f"{_plural(local_n, 'file')} changed on this machine since it last synced: "
+                f"{names({'local', 'added-local'})}. Send them from Choose."
+            )
+        if git_fields.get("dirty"):
+            return "The clone has uncommitted changes. Send to commit and push them."
+    if sync_state == "diverged":
+        return (
+            "This machine and the repo both changed since the last sync: "
+            f"{names({'both', 'local', 'added-local', 'repo', 'added-repo'})}. Decide item by item in Choose."
+        )
+    if sync_state == "ready":
+        differs = int(counts.get("differs") or 0)
+        if not state.get("file_hashes"):
+            return "Nothing has been synced on this machine yet. Choose what to apply or send."
+        return (
+            f"{_plural(differs, 'file')} differ{'s' if differs == 1 else ''} from the repo with no record of an earlier "
+            f"sync: {names({'differs'})}. Pick a side for each in Choose." + left_note
+        )
+    return ""
+
+
 def rollup_sync_state(git_fields: dict[str, Any], counts: dict[str, int], has_baseline: bool) -> str:
     if git_fields.get("conflicts"):
         return "conflicts"
@@ -2605,7 +3728,11 @@ def rollup_sync_state(git_fields: dict[str, Any], counts: dict[str, int], has_ba
     return "in-sync"
 
 
-def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
+def build_snapshot(ctx: Context, fetch: bool = False, integrate: bool = True) -> dict[str, Any]:
+    """Status, inventory and catalogue. With integrate=False (the background
+    update check) origin is fetched but not merged: a slim clone then gets
+    only commits and folder listings, and no file contents, until the owner
+    refreshes, receives or applies."""
     state = load_state(ctx)
     if not state.get("clone_path"):
         return ok(
@@ -2625,10 +3752,12 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         )
     repo = configured_repo(ctx, state)
     fetch_error = None
+    _GARBAGE_FREED[0] += clean_git_garbage(repo)
     if fetch and state.get("repo_url") and not Path(state.get("repo_url", "")).exists():
-        fetch_error = fetch_repo(repo)
+        fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
     git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    if integrate:
+        git_fields = integrate_remote(repo, git_fields)
     validation = validate_repo(repo)
     empty = is_seedable_empty(repo)
     inspect = inspect_repo(ctx, repo, prefer_local=empty)
@@ -2638,6 +3767,7 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         sync_state = "empty"
     elif not validation["valid"]:
         sync_state = "invalid"
+    reason = sync_reason(sync_state, git_fields, diff, state)
     status = {
         "configured": True,
         "sync_state": sync_state,
@@ -2658,11 +3788,19 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         "repo_changes": diff["counts"].get("repo", 0) + diff["counts"].get("added-repo", 0),
         "both_changed": diff["counts"].get("both", 0),
         "unknown_differs": diff["counts"].get("differs", 0),
+        "not_picked": diff["counts"].get("not-picked", 0),
+        "sync_reason": reason,
+        "baseline_commit": (state.get("baseline_commit") or "")[:7],
         "shortcut_changes": len([s for s in (diff.get("shortcuts") or []) if not s.get("hidden")]),
         "plugin_changes": len([p for p in (diff.get("plugins") or []) if not p.get("hidden")]),
         "hidden": state.get("hidden") or [],
         "hidden_count": len(state.get("hidden") or []),
         "plugin_version": PLUGIN_VERSION,
+        "storage": storage_status(ctx, repo),
+        "undo_available": bool(state.get("last_apply_backup")),
+        "last_apply_backup": state.get("last_apply_backup") or "",
+        "has_baseline": bool(state.get("file_hashes")),
+        "receive_all": receive_all_preview(diff) if not state.get("file_hashes") else None,
     }
     return ok(
         {
@@ -2676,8 +3814,32 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
     )
 
 
+def storage_status(ctx: Context, repo: Path) -> dict[str, Any]:
+    worktree = repo_worktree_bytes(repo)
+    git_dir = repo / ".git"
+    history = _tree_disk_usage(git_dir) if git_dir.is_dir() and not git_dir.is_symlink() else 0
+    partial = git_out(repo, "config", "--get", "remote.origin.promisor") == "true"
+    limits = current_limits()
+    try:
+        free = shutil.disk_usage(repo).free
+    except OSError:
+        free = 0
+    return {
+        "worktree_bytes": worktree,
+        "history_bytes": history,
+        "clone_bytes": worktree + history,
+        "partial_clone": partial,
+        "managed": is_managed_clone(ctx, repo),
+        "limits": limits,
+        "limit_bytes": limits["max_clone_mib"] * MIB,
+        "near_limit": (worktree + history) > 0.8 * limits["max_clone_mib"] * MIB,
+        "free_bytes": free,
+        "cleaned_bytes": _GARBAGE_FREED[0],
+    }
+
+
 def cmd_snapshot(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
-    return build_snapshot(ctx, fetch=bool(args.fetch))
+    return build_snapshot(ctx, fetch=bool(args.fetch), integrate=not getattr(args, "check_only", False))
 
 
 def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -2704,6 +3866,9 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     clone_path = ctx.default_clone
     existing_state = load_state(ctx)
     previous_clone: Path | None = None
+    if clone_path.exists() and _clone_is_unfinished(clone_path):
+        # Left by an interrupted first download in an older version.
+        _remove_managed_clone(ctx, clone_path)
     if clone_path.exists() and (clone_path / ".git").exists():
         current_origin = git_out(clone_path, "remote", "get-url", "origin")
         same = (
@@ -2712,10 +3877,10 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         )
         if same:
             persist_git_credential_helper(clone_path, cred_file)
-            fetch_error = fetch_repo(clone_path)
+            fetch_error = fetch_repo(clone_path, managed=True)
             if fetch_error:
                 raise SyncError(fetch_error)
-            result = run_git(clone_path, ["pull", "--ff-only"], timeout=40, disk_root=clone_path)
+            result = run_git(clone_path, ["pull", "--ff-only"], timeout=MERGE_TIMEOUT, disk_root=clone_path, network=True)
             if result.returncode != 0 and "on-disk budget" in (result.stderr or ""):
                 raise SyncError(git_error_message(["pull", "--ff-only"], result))
         else:
@@ -2723,31 +3888,16 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             previous_clone = ctx.state_dir / f"repo.bak.{int(time.time())}"
             clone_path.rename(previous_clone)
             clone_path = ctx.default_clone
-            result = run_git(
-                None,
-                [*git_cred_config_args(cred_file), "clone", "--", clean_url, str(clone_path)],
-                timeout=CLONE_TIMEOUT,
-                cwd=ctx.state_dir,
-                disk_root=clone_path,
-            )
-            if result.returncode != 0:
-                _remove_managed_clone(ctx, clone_path)
-                if previous_clone.exists():
+            try:
+                _clone_managed(ctx, cred_file, clean_url, clone_path)
+            except BaseException:
+                if previous_clone.exists() and not ctx.default_clone.exists():
                     previous_clone.rename(ctx.default_clone)
-                raise SyncError(git_error_message(["clone", clean_url], result))
+                raise
             persist_git_credential_helper(clone_path, cred_file)
     else:
         _remove_managed_clone(ctx, clone_path)
-        result = run_git(
-            None,
-            [*git_cred_config_args(cred_file), "clone", "--", clean_url, str(clone_path)],
-            timeout=CLONE_TIMEOUT,
-            cwd=ctx.state_dir,
-            disk_root=clone_path,
-        )
-        if result.returncode != 0:
-            _remove_managed_clone(ctx, clone_path)
-            raise SyncError(git_error_message(["clone", clean_url], result))
+        _clone_managed(ctx, cred_file, clean_url, clone_path)
         persist_git_credential_helper(clone_path, cred_file)
 
     try:
@@ -2760,6 +3910,37 @@ def cmd_connect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         if previous_clone is not None and previous_clone.exists() and not ctx.default_clone.exists():
             previous_clone.rename(ctx.default_clone)
         raise
+
+
+def _clone_managed(ctx: Context, cred_file: Path | None, clean_url: str, clone_path: Path) -> None:
+    """Clone into the plugin-managed path. Any failure (git error, a stall,
+    a timeout, a disk budget) removes whatever the clone left behind, so a
+    Retry starts from nothing instead of a .git whose HEAD never got set."""
+    try:
+        result = run_git(
+            None,
+            [*git_cred_config_args(cred_file), "clone", "--progress", "--filter=blob:none", "--", clean_url, str(clone_path)],
+            timeout=CLONE_TIMEOUT,
+            cwd=ctx.state_dir,
+            disk_root=clone_path,
+            network=True,
+        )
+    except BaseException:
+        _remove_managed_clone(ctx, clone_path)
+        raise
+    if result.returncode != 0:
+        _remove_managed_clone(ctx, clone_path)
+        raise SyncError(git_error_message(["clone", clean_url], result))
+
+
+def _clone_is_unfinished(clone: Path) -> bool:
+    """git clone writes HEAD as refs/heads/.invalid until it knows the remote's
+    branch; a clone interrupted before then still has it."""
+    try:
+        head = (clone / ".git" / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return head == "ref: refs/heads/.invalid"
 
 
 def finish_connect(ctx: Context, repo: Path, repo_url: str, using_existing: bool, fetch: bool) -> dict[str, Any]:
@@ -2844,12 +4025,16 @@ def copy_mapped_file(
                 raise SyncError(f"Refusing to copy {src}: it resolves outside {src_root}")
         # Only helper-script and hook trees — both explicit opt-in — ever get the
         # executable bit; a script smuggled anywhere else lands non-executable.
+        # A skill's own scripts keep the bit they had at the source, in both
+        # directions, so git records it and the other machine gets it back.
+        source_exec = bool(st.st_mode & stat.S_IXUSR)
         target_mode = (
             0o755
             if (
                 direction == "apply"
                 and (item["path"].startswith("bin/") or item["path"].startswith("omarchy/hooks/"))
             )
+            or ((item["path"].startswith("bin/") or is_skill_payload(item["path"])) and source_exec)
             else 0o600
         )
         if dst_root is not None:
@@ -2937,9 +4122,18 @@ def remove_mapped_file(item: dict[str, Any], direction: str, dst_root: Path) -> 
     return True
 
 
-def backup_local(ctx: Context, files: list[dict[str, Any]], budget: ByteBudget | None = None) -> Path:
+def backup_local(
+    ctx: Context,
+    files: list[dict[str, Any]],
+    budget: ByteBudget | None = None,
+    manifest: list[dict[str, Any]] | None = None,
+) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = ctx.home / ".config" / f"omarchy-backup.{stamp}"
+    n = 1
+    while backup_dir.exists():
+        n += 1
+        backup_dir = ctx.home / ".config" / f"omarchy-backup.{stamp}-{n}"
     copied = 0
     for item in files:
         src = Path(item["local_path"])
@@ -2980,10 +4174,24 @@ def backup_local(ctx: Context, files: list[dict[str, Any]], budget: ByteBudget |
                             f"Backup aborted: {src} grew past the size limit while it was being copied."
                         )
 
+            mode = 0o600
+            try:
+                mode = stat.S_IMODE(os.fstat(src_fd).st_mode) or 0o600
+            except OSError:
+                pass
             _write_within(ctx.home, dest, 0o600, body)
         finally:
             os.close(src_fd)
         copied += 1
+        if manifest is not None:
+            manifest.append(
+                {
+                    "path": item["path"],
+                    "local_path": str(src),
+                    "backup": str(dest.relative_to(backup_dir)),
+                    "mode": mode,
+                }
+            )
     backup_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         backup_dir / "README.txt",
@@ -3007,9 +4215,37 @@ def _check_operation_size(paths: list[str], what: str) -> None:
         if stat.S_ISREG(st.st_mode):
             total += st.st_size
     if total > MAX_SYNC_TOTAL_BYTES:
+        limit_mib = MAX_SYNC_TOTAL_BYTES // MIB
+        suggested = max(limit_mib * 2, (total // MIB) + 512)
         raise SyncError(
-            f"{what} selection totals {total // (1024 * 1024)} MiB, above the "
-            f"{MAX_SYNC_TOTAL_BYTES // (1024 * 1024)} MiB per-operation size limit; select fewer files at a time."
+            f"Nothing was changed: this {what.lower()} would copy {human_bytes(total)}, above the "
+            f"{limit_mib} MiB per-operation size limit. Select fewer items, or "
+            + raise_limit_hint("max_operation_mib", suggested)
+            + ".",
+            extra={"limit": "max_operation_mib", "suggested_mib": suggested},
+        )
+
+
+def check_free_space(dest_root: Path, paths: list[str], what: str) -> None:
+    """Refuse before touching anything when the destination disk cannot hold
+    the selection plus a safety margin."""
+    need = 0
+    for raw in paths:
+        try:
+            st = os.lstat(raw)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            need += st.st_size
+    try:
+        free = shutil.disk_usage(dest_root).free
+    except OSError:
+        return
+    if need + FREE_SPACE_MARGIN_BYTES > free:
+        raise SyncError(
+            f"Nothing was changed: this {what.lower()} needs {human_bytes(need)} but only "
+            f"{human_bytes(free)} is free on {dest_root}. Free some space, then press Retry.",
+            extra={"retryable": True},
         )
 
 
@@ -3144,15 +4380,14 @@ def reload_desktop() -> dict[str, str]:
 def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     repo = configured_repo(ctx, state)
-    fetch_error = fetch_repo(repo)
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    dry_run = bool(getattr(args, "dry_run", False))
+    git_fields = refresh_clone(ctx, repo, dry_run)
     if git_fields["conflicts"]:
         raise SyncError(
             "The git clone has merge conflicts. Resolve them before applying.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The clone has uncommitted changes, so origin could not be merged in. Open the clone and clean it up, then Apply.",
@@ -3163,12 +4398,20 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     shortcut_keys = [s for s in (getattr(args, "shortcut", None) or []) if s]
     plugin_ids = [p for p in (getattr(args, "plugin", None) or []) if p]
     wanted = parse_files_arg(args.files, explicit=explicit)
+    picked_items = [i for i in (getattr(args, "item", None) or []) if i]
+    if picked_items:
+        item_files, item_keys, item_machine = resolve_catalogue_items(diff["catalogue"], picked_items, "apply")
+        wanted = set() if wanted is None else set(wanted)
+        wanted |= item_files
+        shortcut_keys = shortcut_keys + [k for k in item_keys if k not in shortcut_keys]
+        if item_machine:
+            args.include_machine = True
     if plugin_ids:
         extra = expand_plugin_paths(diff["files"], plugin_ids, "apply")
         wanted = set() if wanted is None else set(wanted)
         wanted |= extra
     if getattr(args, "theme", False) or (wanted is not None and THEME_REL in wanted):
-        extra_theme = expand_theme_paths(diff["files"], "apply")
+        extra_theme = expand_theme_paths(diff["files"], "apply", read_theme_slug(repo / THEME_REL, within=repo))
         wanted = set() if wanted is None else set(wanted)
         wanted |= extra_theme
     if shortcut_keys and wanted is not None:
@@ -3186,11 +4429,18 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     chosen = selected_items(diff["files"], wanted, bool(args.include_machine), "apply")
     if shortcut_keys:
         chosen = [i for i in chosen if i["path"] != "hypr/bindings.lua"]
+    if dry_run:
+        # A preview: no backup, no file written, no state recorded, no reload.
+        return dry_run_preview("apply", chosen, shortcut_keys, diff, [], git_fields)
     if not chosen and not shortcut_keys:
         snap = build_snapshot(ctx, fetch=False)
         snap["applied"] = []
         snap["removed"] = []
-        snap["message"] = "Nothing to apply."
+        snap["message"] = (
+            "Nothing to apply: the items you picked are already the same on this machine."
+            if picked_items
+            else "Nothing to apply."
+        )
         return snap
 
     shell_path = ctx.config_omarchy / "shell.json"
@@ -3213,11 +4463,26 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         [i["repo_path"] for i in chosen if not i.get("removal")] + [i["local_path"] for i in backup_targets],
         "Apply",
     )
+    check_free_space(ctx.home, [i["repo_path"] for i in chosen if not i.get("removal")], "Apply")
     budget = ByteBudget(MAX_SYNC_TOTAL_BYTES, "Apply")
-    backup_dir = backup_local(ctx, backup_targets, budget=budget)
+    backed_up: list[dict[str, Any]] = []
+    previous_hashes = dict(state.get("file_hashes") or {})
+    previous_theme = read_theme_slug(ctx.theme_name_path, within=ctx.home)
+    if backup_targets:
+        progress(f"Backing up {len(backup_targets)} files before changing them…", phase="backup", force=True)
+    backup_dir = backup_local(ctx, backup_targets, budget=budget, manifest=backed_up)
+    created_before = [
+        {"path": i["path"], "local_path": i["local_path"]}
+        for i in chosen
+        if not i["local_exists"] and not i.get("removal")
+    ]
+    if shortcut_keys and not bindings_local.is_file():
+        created_before.append({"path": "hypr/bindings.lua", "local_path": str(bindings_local)})
     applied = []
     removed = []
-    for item in chosen:
+    total_items = len(chosen)
+    for n_item, item in enumerate(chosen, 1):
+        progress(f"Applying {n_item} of {total_items}: {item['path']}", phase="apply")
         if item.get("removal"):
             # Backed up just above with the rest of the selection.
             if remove_mapped_file(item, "apply", ctx.home):
@@ -3259,9 +4524,31 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state["file_hashes"] = hashes
     state["last_apply_at"] = now_iso()
     state["last_applied_commit"] = git_fields.get("head_full") or git_out(repo, "rev-parse", "HEAD")
+    state["baseline_commit"] = state["last_applied_commit"]
+    created = []
+    for c in created_before:
+        h = sha256_file(Path(c["local_path"]), within=ctx.home)
+        if h:
+            created.append({**c, "hash": h})
+    write_json(
+        backup_dir / "manifest.json",
+        {
+            "format": "omarchy-sync-mesh-backup",
+            "version": 1,
+            "created_at": now_iso(),
+            "applied": applied,
+            "restore": backed_up,
+            "created": created,
+            "previous_file_hashes": previous_hashes,
+            "previous_theme": previous_theme,
+            "undone": False,
+        },
+        within=ctx.home,
+    )
+    state["last_apply_backup"] = str(backup_dir)
     save_state(ctx, state)
     notes = {}
-    if not args.dry_run:
+    if not args.dry_run and not getattr(args, "no_reload", False):
         notes = reload_desktop()
         if THEME_REL in applied:
             slug = read_theme_slug(ctx.theme_name_path, within=ctx.home)
@@ -3277,10 +4564,13 @@ def cmd_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         slug = read_theme_slug(ctx.theme_name_path, within=ctx.home)
         if slug:
             theme_msg = f" Theme set to {theme_display_name(slug)}."
+    left_out = [s for s in (diff.get("skipped") or []) if "symbolic link" not in s["reason"] and "never copies itself" not in s["reason"]]
+    snap["report"] = build_report("apply", [p for p in applied if p != "hypr/bindings.lua" or not shortcut_keys], diff, left_out, shortcut_keys)
+    snap["undo_available"] = True
     snap["message"] = (
         f"Applied {len(applied)} file{'s' if len(applied) != 1 else ''} from the repo"
         + (f" ({len(removed)} removed from this machine)" if removed else "")
-        + f".{theme_msg}"
+        + f".{theme_msg} Backup: {home_relative(ctx, backup_dir)}. Use Undo last apply to put things back."
     )
     snap["removed"] = removed
     return snap
@@ -3297,19 +4587,80 @@ def ensure_git_identity(repo: Path) -> None:
         run_git(repo, ["config", "user.email", f"{user}@{host}"], check=True)
 
 
+def refresh_clone(ctx: Context, repo: Path, dry_run: bool) -> dict[str, Any]:
+    """Fetch origin and merge what git can settle on its own, or, for a dry
+    run, only read the clone as it is: no fetch, no merge, no garbage cleanup,
+    and no optional index refresh, so a preview never changes the clone."""
+    if dry_run:
+        os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+        return git_status_fields(repo, None)
+    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
+    git_fields = git_status_fields(repo, fetch_error)
+    return integrate_remote(repo, git_fields)
+
+
+def dry_run_preview(
+    direction: str,
+    chosen: list[dict[str, Any]],
+    shortcut_keys: list[str],
+    diff: dict[str, Any],
+    left_out: list[dict[str, Any]],
+    git_fields: dict[str, Any],
+) -> dict[str, Any]:
+    """What a publish or apply would do, with nothing written anywhere."""
+    paths = [i["path"] for i in chosen if not (shortcut_keys and i["path"] == "hypr/bindings.lua")]
+    removals = [i["path"] for i in chosen if i.get("removal")]
+    report = build_report(direction, paths, diff, left_out, shortcut_keys, preview=True)
+    report["dry_run"] = True
+    n = report["files"]
+    verb, where = ("send", "to the repo") if direction == "publish" else ("apply", "to this machine")
+    message = (
+        f"Dry run, nothing was changed. A real run would {verb} {n} file{'s' if n != 1 else ''} "
+        f"({human_bytes(report['bytes'])}) {where}"
+        + (f", removing {len(removals)}" if removals else "")
+        + "."
+    )
+    if not n and not removals:
+        message = f"Dry run, nothing was changed. There is nothing to {verb}."
+    if left_out:
+        message += f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} would be left out (see the report)."
+    if git_fields.get("behind"):
+        message += (
+            f" The clone is {git_fields['behind']} commit{'s' if git_fields['behind'] != 1 else ''} behind origin; "
+            "a real run fetches and merges first, which can change this list."
+        )
+    key = "published" if direction == "publish" else "applied"
+    return ok(
+        {
+            "dry_run": True,
+            "committed": False,
+            "pushed": False,
+            key: [],
+            "would_" + ("publish" if direction == "publish" else "apply"): paths
+            + (["hypr/bindings.lua"] if shortcut_keys else []),
+            "removed": [],
+            "report": report,
+            "message": message,
+            "ahead": git_fields.get("ahead", 0),
+            "behind": git_fields.get("behind", 0),
+            "head": git_fields.get("head", ""),
+        }
+    )
+
+
 def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     repo = configured_repo(ctx, state)
-    capture_package_profile(ctx)
-    fetch_error = fetch_repo(repo)
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        capture_package_profile(ctx)
+    git_fields = refresh_clone(ctx, repo, dry_run)
     if git_fields["conflicts"]:
         raise SyncError(
             "The git clone has merge conflicts. Resolve them before publishing.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The clone has uncommitted changes, so origin could not be merged in. Open the clone and clean it up, then Publish.",
@@ -3320,12 +4671,22 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     shortcut_keys = [s for s in (getattr(args, "shortcut", None) or []) if s]
     plugin_ids = [p for p in (getattr(args, "plugin", None) or []) if p]
     wanted = parse_files_arg(args.files, explicit=explicit)
+    picked_items = [i for i in (getattr(args, "item", None) or []) if i]
+    if picked_items:
+        item_files, item_keys, item_machine = resolve_catalogue_items(diff["catalogue"], picked_items, "publish")
+        wanted = set() if wanted is None else set(wanted)
+        wanted |= item_files
+        shortcut_keys = shortcut_keys + [k for k in item_keys if k not in shortcut_keys]
+        if item_machine:
+            args.include_machine = True
     if plugin_ids:
         extra = expand_plugin_paths(diff["files"], plugin_ids, "publish")
         wanted = set() if wanted is None else set(wanted)
         wanted |= extra
     if getattr(args, "theme", False) or (wanted is not None and THEME_REL in wanted):
-        extra_theme = expand_theme_paths(diff["files"], "publish")
+        extra_theme = expand_theme_paths(
+            diff["files"], "publish", read_theme_slug(ctx.theme_name_path, within=ctx.home)
+        )
         wanted = set() if wanted is None else set(wanted)
         wanted |= extra_theme
     if shortcut_keys and wanted is not None:
@@ -3343,9 +4704,13 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     chosen = selected_items(diff["files"], wanted, bool(args.include_machine), "publish")
     if shortcut_keys:
         chosen = [i for i in chosen if i["path"] != "hypr/bindings.lua"]
+    if dry_run:
+        # A preview: nothing is copied, committed, pushed or recorded.
+        left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
+        return dry_run_preview("publish", chosen, shortcut_keys, diff, left_out, git_fields)
     if not chosen and not shortcut_keys:
         if args.push and git_fields["ahead"] and not git_fields["behind"]:
-            result = run_git(repo, ["push", "-u", "origin", "HEAD"], timeout=PUSH_TIMEOUT)
+            result = run_git(repo, ["push", "--progress", "-u", "origin", "HEAD"], timeout=PUSH_TIMEOUT, network=True)
             snap = build_snapshot(ctx, fetch=False)
             if result.returncode != 0:
                 snap["push_error"] = git_error_message(["push"], result)
@@ -3359,15 +4724,22 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         snap = build_snapshot(ctx, fetch=False)
         snap["published"] = []
         snap["removed"] = []
-        snap["message"] = "Nothing to publish."
+        left_out = publish_left_out(diff, set(), bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
+        snap["report"] = build_report("publish", [], diff, left_out)
+        snap["message"] = "Nothing to publish: the repo already has this machine's portable setup." + (
+            f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} left out on purpose (see the report)." if left_out else ""
+        )
         return snap
 
     _check_operation_size([i["local_path"] for i in chosen if not i.get("removal")], "Publish")
+    check_free_space(repo, [i["local_path"] for i in chosen if not i.get("removal")], "Publish")
     budget = ByteBudget(MAX_SYNC_TOTAL_BYTES, "Publish")
     write_marker(repo)
     published = []
     removed = []
-    for item in chosen:
+    total_items = len(chosen)
+    for n_item, item in enumerate(chosen, 1):
+        progress(f"Copying {n_item} of {total_items} into the repo: {item['path']}", phase="copy")
         if item.get("removal"):
             # git add -A below stages the deletion; history is the backup here.
             if remove_mapped_file(item, "publish", repo):
@@ -3391,8 +4763,9 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     strip_plugin_git_dirs(repo)
 
     ensure_git_identity(repo)
-    run_git(repo, ["add", "-A"], check=True)
-    porcelain = git_out(repo, "status", "--porcelain")
+    progress("Saving the change in git…", phase="commit", force=True)
+    run_git(repo, ["add", "-A"], check=True, timeout=600)
+    porcelain = git_out(repo, "status", "--porcelain", timeout=120)
     committed = False
     if porcelain:
         host = socket.gethostname()
@@ -3401,7 +4774,7 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         if len(published) > 30:
             listed += f"\n- … {len(published) - 30} more"
         message = args.message or f"Sync config from {host}\n\n{listed}\n"
-        result = run_git(repo, ["commit", "-m", message], timeout=30)
+        result = run_git(repo, ["commit", "-m", message], timeout=600)
         if result.returncode != 0:
             raise SyncError(git_error_message(["commit"], result))
         committed = True
@@ -3409,7 +4782,7 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     pushed = False
     push_error = None
     if args.push:
-        result = run_git(repo, ["push", "-u", "origin", "HEAD"], timeout=PUSH_TIMEOUT)
+        result = run_git(repo, ["push", "--progress", "-u", "origin", "HEAD"], timeout=PUSH_TIMEOUT, network=True)
         if result.returncode != 0:
             push_error = git_error_message(["push"], result)
         else:
@@ -3420,6 +4793,11 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     for item in post:
         if item["local_exists"] and item["repo_exists"] and item["local_hash"] == item["repo_hash"] and item["local_hash"]:
             hashes[item["path"]] = item["local_hash"]
+        elif item["path"] == "hypr/bindings.lua" and shortcut_keys and item["local_hash"]:
+            # Only some shortcuts were merged into the repo's file: this
+            # machine agreed with it as its own file stands, so the repo's
+            # other shortcuts read as incoming, not as a change made here.
+            hashes[item["path"]] = item["local_hash"]
         elif item["path"] in published:
             live = sha256_file(Path(item["repo_path"]), within=repo)
             if live:
@@ -3428,25 +4806,111 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         hashes.pop(rel, None)
     state["file_hashes"] = hashes
     state["last_publish_at"] = now_iso()
+    # This machine and the repo agreed at this commit: the reference for
+    # telling items it never picked from items added to the repo since.
+    state["baseline_commit"] = git_out(repo, "rev-parse", "HEAD") or state.get("baseline_commit", "")
     save_state(ctx, state)
     snap = build_snapshot(ctx, fetch=False)
     snap["published"] = published
     snap["committed"] = committed
     snap["pushed"] = pushed
+    left_out = publish_left_out(diff, {i["path"] for i in chosen}, bool(args.include_machine), full_send=getattr(args, "side", None) == "local")
+    snap["report"] = build_report(
+        "publish", [p for p in published if p != "hypr/bindings.lua" or not shortcut_keys], diff, left_out, shortcut_keys
+    )
+    left_note = (
+        f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} left out on purpose (see the report)." if left_out else ""
+    )
     if push_error:
         snap["push_error"] = push_error
         snap["ok"] = True
+        snap["retryable"] = True
         snap["message"] = (
-            f"Saved {len(published)} file{'s' if len(published) != 1 else ''} in the repo, but push failed: {push_error}"
+            f"Saved {len(published)} file{'s' if len(published) != 1 else ''} in the local copy of the repo, "
+            f"but the upload to GitHub failed: {push_error} Press Retry to upload again; nothing is lost."
         )
     else:
         snap["message"] = (
-            f"Published {len(published)} file{'s' if len(published) != 1 else ''} to the repo"
-            + (f" ({len(removed)} removed)" if removed else "")
-            + (" and pushed." if pushed else ". Commit is local until you push.")
+            f"Sent {len(published)} file{'s' if len(published) != 1 else ''} ({human_bytes(snap['report']['bytes'])}) to the repo"
+            + (f", {len(removed)} removed" if removed else "")
+            + (" and uploaded it." if pushed else ". The commit stays local until you push.")
+            + left_note
         )
     snap["removed"] = removed
     return snap
+
+
+HELD_RECEIVE_NEW = "new in the repo and not picked here; pick it in Choose items to take it"
+HELD_RECEIVE_DIFFERS = "this machine has its own version and never synced it, so Receive kept it; pick a side in Choose items"
+
+
+def receive_all_preview(diff: dict[str, Any]) -> dict[str, int]:
+    """What the confirmed first-sync Receive (take every safe item) would
+    bring, so its confirm can say it in numbers: items, files, bytes, and
+    how many of this machine's own files it replaces."""
+    items: set[str] = set()
+    files = replaces = size = 0
+    for item in diff.get("files") or []:
+        if item.get("hidden") or not item.get("portable") or not item.get("repo_exists"):
+            continue
+        if item.get("status") not in {"repo", "added-repo", "differs"}:
+            continue
+        files += 1
+        items.add(catalogue_key(item["path"])[0])
+        if item.get("local_exists"):
+            replaces += 1
+        try:
+            size += os.lstat(item["repo_path"]).st_size
+        except OSError:
+            pass
+    return {"items": len(items), "files": files, "bytes": size, "replaces": replaces}
+
+
+def receive_selection(
+    diff: dict[str, Any], include_machine: bool
+) -> tuple[list[str], list[str], bool, list[dict[str, Any]]]:
+    """What Receive from repo takes on a machine that has synced before: the
+    repo's changes to items this machine already has. Items it never picked
+    and files it has in its own never-synced version stay as they are; they
+    come back as left-out rows (one per item, not per file) for the report."""
+    entries = {e["id"]: e for e in (diff.get("catalogue") or {}).get("entries") or []}
+    held: list[dict[str, Any]] = []
+    held_entries: set[str] = set()
+
+    def hold_entry(entry_id: str, name: str) -> None:
+        if entry_id not in held_entries:
+            held_entries.add(entry_id)
+            held.append({"path": name, "reason": HELD_RECEIVE_NEW, "bytes": 0})
+
+    files: list[str] = []
+    for item in diff.get("files") or []:
+        if item.get("hidden") or not (item.get("portable") or include_machine) or not item.get("repo_exists"):
+            continue
+        status = item.get("status")
+        entry_id, _cat, name = catalogue_key(item["path"])
+        owned = bool((entries.get(entry_id) or {}).get("on_machine"))
+        if status == "repo" or (status == "added-repo" and owned and not item.get("not_picked")):
+            files.append(item["path"])
+        elif status == "added-repo":
+            hold_entry(entry_id, (entries.get(entry_id) or {}).get("name") or name)
+        elif status == "differs":
+            held.append({"path": item["path"], "reason": HELD_RECEIVE_DIFFERS, "bytes": 0})
+    shortcuts: list[str] = []
+    for sc in diff.get("shortcuts") or []:
+        if sc.get("hidden"):
+            continue
+        status = sc.get("status")
+        if status == "repo":
+            shortcuts.append(str(sc.get("keys")))
+        elif status == "added-repo":
+            hold_entry("shortcut:" + str(sc.get("keys")), f"{sc.get('keys')} — {sc.get('label')}")
+        elif status == "differs":
+            held.append({"path": "hypr/bindings.lua: " + str(sc.get("keys")), "reason": HELD_RECEIVE_DIFFERS, "bytes": 0})
+    if diff.get("shortcuts"):
+        # Shortcuts are taken one by one; the whole file would bring the rest.
+        files = [f for f in files if f != "hypr/bindings.lua"]
+    theme = THEME_REL in files
+    return files, shortcuts, theme, held
 
 
 def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -3458,14 +4922,13 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         side = "repo"
 
     repo = configured_repo(ctx)
-    if side == "local":
+    dry_run = bool(getattr(args, "dry_run", False))
+    if side == "local" and not dry_run:
         capture_package_profile(ctx)
-    fetch_error = fetch_repo(repo)
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
-    if git_fields["behind"] and side == "repo":
+    git_fields = refresh_clone(ctx, repo, dry_run)
+    if git_fields["behind"] and side == "repo" and not dry_run:
         ensure_git_identity(repo)
-        merge = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + (git_fields["branch"] or "main")], timeout=40, disk_root=repo)
+        merge = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + (git_fields["branch"] or "main")], timeout=MERGE_TIMEOUT, disk_root=repo, network=True)
         if merge.returncode != 0:
             conflicts = git_status_fields(repo).get("conflicts") or []
             if conflicts:
@@ -3478,8 +4941,7 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     state = load_state(ctx)
     diff = annotate_diff(ctx, repo, state)
     incoming = {"repo", "added-repo", "differs", "both"}
-    outgoing = {"local", "added-local", "differs", "both"}
-    wanted_status = incoming if side == "repo" else outgoing
+    wanted_status = incoming if side == "repo" else full_send_outgoing()
 
     files = [
         item["path"]
@@ -3494,10 +4956,17 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         for item in (diff.get("shortcuts") or [])
         if not item.get("hidden") and item.get("status") in wanted_status
     ]
+    if side == "local" and diff.get("shortcuts"):
+        # Shortcuts travel one by one through the merge; sending the whole
+        # bindings.lua would drop the ones only the repo has.
+        files = [f for f in files if f != "hypr/bindings.lua"]
     # Files are selected individually above; expanding plugin bundles here
     # would also include deletions that were never explicitly selected.
     plugins: list[str] = []
     theme = any(item["path"] == THEME_REL and not item.get("hidden") and item.get("status") in wanted_status for item in diff["files"])
+    held_back: list[dict[str, Any]] = []
+    if side == "repo" and getattr(args, "receive", False):
+        files, shortcuts, theme, held_back = receive_selection(diff, bool(args.include_machine))
 
     nested = argparse.Namespace(
         explicit=True,
@@ -3517,20 +4986,49 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         url=None,
     )
 
+    if dry_run:
+        preview = (cmd_apply if side == "repo" else cmd_publish)(ctx, nested)
+        preview["resync"] = side
+        return preview
+
     if side == "repo":
+        held_note = ""
+        if held_back:
+            n_new = sum(1 for h in held_back if h["reason"] == HELD_RECEIVE_NEW)
+            n_own = len(held_back) - n_new
+            bits = []
+            if n_new:
+                bits.append(f"{n_new} item{'s' if n_new != 1 else ''} new in the repo")
+            if n_own:
+                bits.append(f"{n_own} file{'s' if n_own != 1 else ''} with this machine's own version")
+            held_note = " Not taken: " + " and ".join(bits) + " (see the report; pick them in Choose items)."
         if not files and not shortcuts and not plugins and not theme:
             snap = build_snapshot(ctx, fetch=False)
-            snap["message"] = "Nothing from the repo to apply. This machine may already match."
+            snap["message"] = "Nothing from the repo to update here." + held_note
+            if held_back:
+                snap["report"] = build_report("apply", [], diff, held_back)
             return snap
         result = cmd_apply(ctx, nested)
-        result["message"] = "Resynced this machine from the repo. " + str(result.get("message") or "")
+        if held_back and isinstance(result.get("report"), dict):
+            report = result["report"]
+            merged = held_back + list(report.get("left_out") or [])
+            report["left_out"] = merged[:200]
+            report["left_out_count"] = len(merged)
+        result["message"] = "Resynced this machine from the repo. " + str(result.get("message") or "") + held_note
         result["resync"] = "repo"
         return result
 
     nested.push = True
     if not files and not shortcuts and not plugins and not theme and not git_fields.get("ahead"):
         snap = build_snapshot(ctx, fetch=False)
-        snap["message"] = "Nothing local to publish."
+        # Still say what was left out and why: a machine whose only new things
+        # are a too-big video or a symlink must not hear just "nothing to do".
+        left_out = publish_left_out(diff, set(), bool(args.include_machine), full_send=True)
+        snap["published"] = []
+        snap["report"] = build_report("publish", [], diff, left_out)
+        snap["message"] = "Nothing new to send: the repo already has this machine's portable setup." + (
+            f" {len(left_out)} item{'s' if len(left_out) != 1 else ''} left out on purpose (see the report)." if left_out else ""
+        )
         return snap
     result = cmd_publish(ctx, nested)
     result["message"] = "Published this machine as the source of truth. " + str(result.get("message") or "")
@@ -3549,18 +5047,35 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     """
     state = load_state(ctx)
     repo = configured_repo(ctx, state)
-    fetch_error = fetch_repo(repo)
-    remote_source = str(state.get("repo_url") or "")
-    if fetch_error and not Path(remote_source).expanduser().exists():
-        raise SyncError("Could not refresh the source repository: " + fetch_error)
-    git_fields = git_status_fields(repo, fetch_error)
-    git_fields = integrate_remote(repo, git_fields)
+    if not state.get("file_hashes") and not getattr(args, "yes", False):
+        # A machine that never synced has no baseline: "receive everything"
+        # would overwrite its own configs wholesale. Send the owner to the
+        # catalogue to pick items instead of doing it behind a right-click.
+        if getattr(args, "dry_run", False):
+            return ok({"dry_run": True, "needs_choice": True, "message": "Dry run, nothing was changed. First sync on this machine: open Choose to pick what to apply."})
+        snap = build_snapshot(ctx, fetch=True)
+        snap["needs_choice"] = True
+        snap["message"] = (
+            "First sync on this machine: nothing was changed. Open Choose to pick what to apply, "
+            "or press Receive from repo and confirm to take every safe item."
+        )
+        return snap
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run:
+        git_fields = refresh_clone(ctx, repo, True)
+    else:
+        fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
+        remote_source = str(state.get("repo_url") or "")
+        if fetch_error and not Path(remote_source).expanduser().exists():
+            raise SyncError("Could not refresh the source repository: " + fetch_error)
+        git_fields = git_status_fields(repo, fetch_error)
+        git_fields = integrate_remote(repo, git_fields)
     if git_fields["conflicts"]:
         raise SyncError(
             "The sync clone has git conflicts. Choose a side for each conflict before refreshing.",
             extra={"conflicts": git_fields["conflicts"]},
         )
-    if git_fields["behind"]:
+    if git_fields["behind"] and not dry_run:
         raise SyncError(
             git_fields.get("merge_error")
             or "The local clone cannot safely merge the remote updates. Review the changes before refreshing.",
@@ -3580,6 +5095,15 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         if not item.get("hidden") and item.get("status") in decision_statuses:
             review_rows.append(str(item.get("id") or item.get("path") or "bundle"))
 
+    if review_rows and dry_run:
+        return ok(
+            {
+                "dry_run": True,
+                "needs_review": True,
+                "review_rows": review_rows,
+                "message": "Dry run, nothing was changed. Local edits were detected; a real sync would ask you to review them.",
+            }
+        )
     if review_rows:
         snap = build_snapshot(ctx, fetch=False)
         snap["needs_review"] = True
@@ -3603,8 +5127,13 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         args=[],
         command="resync",
         url=None,
+        # A machine that synced before takes updates to what it has; the
+        # confirmed first-sync "take every safe item" takes everything.
+        receive=bool(state.get("file_hashes")),
     )
     result = cmd_resync(ctx, nested)
+    if dry_run:
+        return result
     result["auto_applied"] = True
     result["message"] = "Refresh complete. " + str(result.get("message") or "")
     return result
@@ -3634,7 +5163,7 @@ def cmd_install_apps(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_pull(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     repo = configured_repo(ctx)
-    fetch_error = fetch_repo(repo)
+    fetch_error = fetch_repo(repo, managed=is_managed_clone(ctx, repo))
     if fetch_error:
         raise SyncError(fetch_error)
     git_fields = git_status_fields(repo)
@@ -3644,7 +5173,7 @@ def cmd_pull(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         snap["pulled"] = False
         return snap
     ensure_git_identity(repo)
-    result = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + git_fields["branch"]], timeout=40, disk_root=repo)
+    result = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + git_fields["branch"]], timeout=MERGE_TIMEOUT, disk_root=repo, network=True)
     if result.returncode != 0:
         conflicts = git_status_fields(repo).get("conflicts") or []
         if conflicts:
@@ -3955,6 +5484,169 @@ def cmd_unhide(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return snap
 
 
+def cmd_undo(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """Put back what the last apply changed on this machine, from its backup:
+    overwritten and deleted files get their old content back, files the apply
+    created are removed (unless edited since), the sync baseline and the
+    active theme return to what they were."""
+    state = load_state(ctx)
+    raw = str(state.get("last_apply_backup") or "")
+    if not raw:
+        raise SyncError("There is no apply to undo on this machine yet.")
+    backup_dir = Path(raw)
+    try:
+        backup_dir.resolve().relative_to(ctx.home.resolve())
+    except (ValueError, OSError):
+        raise SyncError("The last backup is outside your home folder; refusing to restore from it.")
+    manifest = load_json(backup_dir / "manifest.json", default=None, within=ctx.home)
+    if not isinstance(manifest, dict) or manifest.get("format") != "omarchy-sync-mesh-backup":
+        raise SyncError(
+            f"The backup {backup_dir} has no restore list (it was made by an older Sync Mesh). "
+            "Copy files back from it by hand."
+        )
+    if manifest.get("undone"):
+        raise SyncError("The last apply was already undone.")
+    if getattr(args, "dry_run", False):
+        would_restore = [str(e.get("path")) for e in manifest.get("restore") or [] if e.get("backup")]
+        would_remove = [
+            str(e.get("path"))
+            for e in manifest.get("created") or []
+            if Path(str(e.get("local_path") or "")).is_file()
+        ]
+        return ok(
+            {
+                "dry_run": True,
+                "would_restore": would_restore,
+                "would_remove": would_remove,
+                "backup_dir": str(backup_dir),
+                "message": (
+                    f"Dry run, nothing was changed. Undo would put back {_plural(len(would_restore), 'file')}"
+                    + (f" and remove {_plural(len(would_remove), 'new file')} (unless edited since)" if would_remove else "")
+                    + "."
+                ),
+            }
+        )
+    restored: list[str] = []
+    deleted: list[str] = []
+    kept: list[dict[str, str]] = []
+    for entry in manifest.get("restore") or []:
+        rel_backup = str(entry.get("backup") or "")
+        local = Path(str(entry.get("local_path") or ""))
+        if not rel_backup or not validate_safe_rel_path(rel_backup):
+            continue
+        try:
+            local.resolve().relative_to(ctx.home.resolve())
+        except (ValueError, OSError):
+            continue
+        src = backup_dir / rel_backup
+        fd = _open_bound(src, MAX_SYNC_FILE_BYTES, within=backup_dir)
+        if fd is None:
+            kept.append({"path": str(entry.get("path")), "reason": "its backup copy is missing"})
+            continue
+        try:
+            mode = int(entry.get("mode") or 0o600) & 0o777
+
+            def body(tmp_fd: int, src_fd: int = fd) -> None:
+                while True:
+                    chunk = os.read(src_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    _write_all(tmp_fd, chunk)
+
+            _write_within(ctx.home, local, mode, body)
+        finally:
+            os.close(fd)
+        restored.append(str(entry.get("path")))
+    for entry in manifest.get("created") or []:
+        local = Path(str(entry.get("local_path") or ""))
+        try:
+            rel = local.resolve().relative_to(ctx.home.resolve())
+        except (ValueError, OSError):
+            continue
+        if not local.is_file():
+            continue
+        if sha256_file(local, within=ctx.home) != entry.get("hash"):
+            kept.append({"path": str(entry.get("path")), "reason": "you changed it after the apply, so it was kept"})
+            continue
+        remove_mapped_file({"local_path": str(ctx.home / rel)}, "apply", ctx.home)
+        deleted.append(str(entry.get("path")))
+    previous = manifest.get("previous_file_hashes")
+    if isinstance(previous, dict):
+        state["file_hashes"] = previous
+    state["last_apply_backup"] = ""
+    save_state(ctx, state)
+    manifest["undone"] = True
+    manifest["undone_at"] = now_iso()
+    write_json(backup_dir / "manifest.json", manifest, within=ctx.home)
+    notes: dict[str, str] = {}
+    if not args.dry_run and not getattr(args, "no_reload", False):
+        notes = reload_desktop()
+        prev_theme = str(manifest.get("previous_theme") or "")
+        if prev_theme and THEME_REL in (manifest.get("applied") or []):
+            note = apply_omarchy_theme(prev_theme, dry_run=False)
+            if note:
+                notes["theme"] = note
+    snap = build_snapshot(ctx, fetch=False)
+    snap["undone"] = {"restored": restored, "deleted": deleted, "kept": kept, "backup_dir": str(backup_dir)}
+    snap["reload"] = notes
+    snap["message"] = (
+        f"Undid the last apply: {len(restored)} file{'s' if len(restored) != 1 else ''} put back"
+        + (f", {len(deleted)} new file{'s' if len(deleted) != 1 else ''} removed" if deleted else "")
+        + (f", {len(kept)} kept (see details)" if kept else "")
+        + "."
+    )
+    return snap
+
+
+def cmd_settings(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """Show or change the size limits. --set key=value (MiB), repeatable."""
+    current = load_limits(ctx)
+    changes = [c for c in (getattr(args, "set", None) or []) if c]
+    if getattr(args, "reset", False):
+        current = dict(DEFAULT_LIMITS)
+    for change in changes:
+        key, _, value = change.partition("=")
+        key = key.strip().replace("-", "_")
+        if key not in DEFAULT_LIMITS:
+            raise SyncError(f"Unknown setting {key!r}. Use one of: {', '.join(DEFAULT_LIMITS)}.")
+        try:
+            number = int(value.strip().lower().removesuffix("mib").removesuffix("mb").strip())
+        except ValueError:
+            raise SyncError(f"{key} needs a whole number of MiB, for example {key}={DEFAULT_LIMITS[key] * 2}.")
+        if number <= 0:
+            raise SyncError(f"{key} must be more than 0.")
+        if key == "max_file_mib" and number > MAX_FILE_MIB_CEILING:
+            raise SyncError(f"max_file_mib can be at most {MAX_FILE_MIB_CEILING}: GitHub rejects files over 100 MB.")
+        current[key] = number
+    if changes or getattr(args, "reset", False):
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        write_json(settings_path(ctx), current, within=ctx.state_dir)
+        apply_limits(current)
+    return ok(
+        {
+            "settings": current,
+            "defaults": DEFAULT_LIMITS,
+            "message": "Limits saved." if changes or getattr(args, "reset", False) else "Current limits (MiB).",
+        }
+    )
+
+
+def cmd_catalogue(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """The repo's contents as pickable items. With --text, a readable list."""
+    snap = build_snapshot(ctx, fetch=bool(args.fetch))
+    cat = (snap.get("diff") or {}).get("catalogue") or {"entries": [], "categories": []}
+    if getattr(args, "text", False):
+        lines = []
+        for c in cat["categories"]:
+            lines.append(f"\n{c['title']} ({c['count']})")
+            for e in cat["entries"]:
+                if e["category"] != c["id"]:
+                    continue
+                lines.append(f"  [{e['state_label']}] {e['name']}  —  {e['detail']}  (id: {e['id']})")
+        return ok({"text": "\n".join(lines).strip(), "catalogue": cat, "status": snap.get("status")})
+    return ok({"catalogue": cat, "status": snap.get("status")})
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Omarchy Sync Mesh backend")
     parser.add_argument(
@@ -3977,16 +5669,30 @@ def build_parser() -> argparse.ArgumentParser:
             "unhide",
             "open",
             "terminal",
+            "undo",
+            "settings",
+            "catalogue",
         ],
     )
     parser.add_argument("args", nargs="*")
     parser.add_argument("--fetch", action="store_true")
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="snapshot --fetch: learn what is new without updating the clone (downloads no file contents)",
+    )
     parser.add_argument("--push", action="store_true")
     parser.add_argument("--include-machine", action="store_true")
     parser.add_argument("--files", default=None)
     parser.add_argument("--explicit", action="store_true")
     parser.add_argument("--shortcut", action="append", default=None)
     parser.add_argument("--plugin", action="append", default=None)
+    parser.add_argument(
+        "--item",
+        action="append",
+        default=None,
+        help="Catalogue item id to apply/publish (repeatable); see the catalogue command",
+    )
     parser.add_argument("--theme", action="store_true")
     parser.add_argument("--message", default=None)
     parser.add_argument("--delete-clone", action="store_true")
@@ -3995,6 +5701,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stdin", action="store_true", help="Read input URL from stdin")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--yes", action="store_true", help="sync: confirm taking every safe item on a first sync")
+    parser.add_argument("--set", action="append", default=None, help="settings: key=MiB (repeatable)")
+    parser.add_argument("--reset", action="store_true", help="settings: back to the default limits")
+    parser.add_argument("--text", action="store_true", help="catalogue: print a readable list")
     return parser
 
 
@@ -4030,19 +5740,105 @@ def dispatch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_open(ctx, args)
     if command == "terminal":
         return cmd_terminal(ctx, args)
+    if command == "undo":
+        return cmd_undo(ctx, args)
+    if command == "settings":
+        return cmd_settings(ctx, args)
+    if command == "catalogue":
+        return cmd_catalogue(ctx, args)
     raise SyncError(f"Unknown command: {command}")
 
 
+UNLOCKED_COMMANDS = {"open", "terminal"}
+LOCK_WAIT_SECONDS = 3.0
+
+
+def acquire_lock(ctx: Context) -> Any:
+    """One Sync Mesh operation at a time per user: two git processes in the
+    same clone (a panel refresh and a right-click sync) corrupt each other's
+    transfers and leave tmp_pack garbage behind."""
+    import fcntl
+
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(ctx.state_dir / ".lock", "a+")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.monotonic() >= deadline:
+                handle.close()
+                raise SyncError(
+                    "Another Sync Mesh operation is still running (for example a large download). "
+                    "Wait for it to finish, then press Retry.",
+                    extra={"retryable": True, "busy": True},
+                )
+            time.sleep(0.2)
+
+
+def failure_status(ctx: Context) -> dict[str, Any] | None:
+    """A minimal status for a failed command on a linked machine, so the panel
+    keeps showing the linked repo (with Retry / Raise limit) instead of falling
+    back to the first-time setup screen."""
+    try:
+        state = load_state(ctx)
+        raw = state.get("clone_path") or ""
+        if not raw:
+            return None
+        repo = Path(raw)
+        status: dict[str, Any] = {
+            "configured": True,
+            "sync_state": "error",
+            "repo_url": state.get("repo_url") or "",
+            "clone_path": raw,
+            "connected_at": state.get("connected_at"),
+            "last_apply_at": state.get("last_apply_at"),
+            "last_publish_at": state.get("last_publish_at"),
+            "hostname": socket.gethostname(),
+            "plugin_version": PLUGIN_VERSION,
+            "hidden": state.get("hidden") or [],
+            "hidden_count": len(state.get("hidden") or []),
+            "undo_available": bool(state.get("last_apply_backup")),
+            "last_apply_backup": state.get("last_apply_backup") or "",
+            "has_baseline": bool(state.get("file_hashes")),
+        }
+        if repo.is_dir():
+            status["storage"] = storage_status(ctx, repo)
+        return status
+    except Exception:  # noqa: BLE001 — best effort, never mask the real error
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    global _PROGRESS_ENABLED
     parser = build_parser()
     args = parser.parse_args(argv)
     ctx = Context.from_env()
+    _PROGRESS_ENABLED = True
+    lock = None
     try:
+        apply_limits(load_limits(ctx))
+        if args.command not in UNLOCKED_COMMANDS:
+            lock = acquire_lock(ctx)
+        load_hash_cache(ctx)
         result = dispatch(ctx, args)
     except SyncError as exc:
         result = fail(str(exc), **exc.extra)
     except Exception as exc:  # noqa: BLE001 — CLI must never print a traceback to QML
         result = fail(str(exc) or exc.__class__.__name__)
+    finally:
+        try:
+            save_hash_cache(ctx)
+        except Exception:  # noqa: BLE001
+            pass
+        if lock is not None:
+            lock.close()
+        _PROGRESS_ENABLED = False
+    if not result.get("ok") and "status" not in result and args.command in {"snapshot", "status"}:
+        fallback = failure_status(ctx)
+        if fallback:
+            result["status"] = fallback
     payload = json.dumps(result, ensure_ascii=False)
     if len(payload.encode("utf-8")) > MAX_RESPONSE_BYTES:
         # Enforce the bound before writing, not after the panel has buffered it all.
