@@ -2851,6 +2851,82 @@ class UsableCheckReproducerTests(unittest.TestCase):
             self.assertTrue((clone / "omarchy" / "themes" / "ember" / "loop.mp4").is_file())
 
 
+    def test_receive_updates_only_what_this_machine_has(self) -> None:
+        # Round 2 break: connect, apply one item, then Receive from repo took
+        # every theme, switched the active theme and replaced this machine's
+        # own CLAUDE.md and shell.json without a question.
+        with TempHome() as server, TempHome() as laptop:
+            remote = bare_remote(server)
+            for slug in ("alpha", "beta"):
+                write(server.ctx.user_themes / slug / "colors.toml", f'accent = "{slug}"\n')
+            write(server.ctx.theme_name_path, "alpha\n")
+            write(server.home / ".claude" / "CLAUDE.md", "# Server rules\n")
+            write(server.ctx.config_omarchy / "shell.json", '{"version": 1, "bar": {"position": "top"}}\n')
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(server.ctx, argparse_ns(args=["file://" + str(remote)]))
+                self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+
+                write(laptop.ctx.theme_name_path, "mine\n")
+                write(laptop.home / ".claude" / "CLAUDE.md", "# Laptop rules\n")
+                write(laptop.ctx.config_omarchy / "shell.json", '{"version": 1, "bar": {"position": "bottom"}}\n')
+                cs.cmd_connect(laptop.ctx, argparse_ns(args=["file://" + str(remote)]))
+                with patch.object(cs, "reload_desktop", lambda: {}), patch.object(cs, "apply_omarchy_theme", lambda slug, dry_run=False: None):
+                    picked = cs.cmd_apply(laptop.ctx, argparse_ns(explicit=True, item=["theme:beta"]))
+                    self.assertTrue(picked["ok"], picked)
+
+                    # The server then updates beta and adds a new theme.
+                    write(server.ctx.user_themes / "beta" / "colors.toml", 'accent = "beta-2"\n')
+                    write(server.ctx.user_themes / "gamma" / "colors.toml", 'accent = "gamma"\n')
+                    self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+
+                    received = cs.cmd_sync(laptop.ctx, argparse_ns())
+            self.assertTrue(received["ok"], received)
+            themes = laptop.ctx.user_themes
+            self.assertEqual((themes / "beta" / "colors.toml").read_text(encoding="utf-8"), 'accent = "beta-2"\n')
+            self.assertFalse((themes / "alpha").exists(), "a theme never picked here must not arrive")
+            self.assertFalse((themes / "gamma").exists(), "a theme new in the repo must not arrive unasked")
+            self.assertEqual(laptop.ctx.theme_name_path.read_text(encoding="utf-8"), "mine\n")
+            self.assertEqual((laptop.home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# Laptop rules\n")
+            self.assertIn('"bottom"', (laptop.ctx.config_omarchy / "shell.json").read_text(encoding="utf-8"))
+            reasons = {x["path"]: x["reason"] for x in received["report"]["left_out"]}
+            self.assertIn("Choose", reasons.get("ai/claude/CLAUDE.md", ""))
+            self.assertIn("Choose", reasons.get("omarchy/shell.json", ""))
+            self.assertTrue(any("Gamma" in p or "gamma" in p for p in reasons), reasons)
+            self.assertIn("not taken", received["message"].lower())
+
+    def test_a_non_ascii_file_name_is_not_counted_as_new(self) -> None:
+        # Round 2 break: "guia de ação.txt" in a theme the laptop never picked
+        # read as new in the repo, so the state said remote-ahead.
+        with TempHome() as server, TempHome() as laptop:
+            remote = bare_remote(server)
+            write(server.ctx.user_themes / "alpha" / "colors.toml", 'accent = "alpha"\n')
+            write(server.ctx.user_themes / "alpha" / "guia de ação.txt", "notas\n")
+            write(server.ctx.user_themes / "beta" / "colors.toml", 'accent = "beta"\n')
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(server.ctx, argparse_ns(args=["file://" + str(remote)]))
+                self.assertTrue(cs.cmd_resync(server.ctx, argparse_ns(side="local"))["ok"])
+            cs.cmd_connect(laptop.ctx, argparse_ns(args=["file://" + str(remote)]))
+            with patch.object(cs, "reload_desktop", lambda: {}):
+                self.assertTrue(cs.cmd_apply(laptop.ctx, argparse_ns(explicit=True, item=["theme:beta"]))["ok"])
+            snap = cs.cmd_snapshot(laptop.ctx, argparse_ns())
+            entries = {e["id"]: e for e in snap["diff"]["catalogue"]["entries"]}
+            self.assertEqual(entries["theme:alpha"]["state"], "not-picked")
+            self.assertNotEqual(snap["sync_state"], "remote-ahead", snap["status"].get("sync_reason"))
+
+    def test_a_plain_text_file_in_local_bin_is_not_called_a_program(self) -> None:
+        with TempHome() as env:
+            remote = bare_remote(env)
+            write(env.ctx.local_bin / "notes.txt", "just some notes\n")
+            (env.ctx.local_bin / "compiled").write_bytes(b"\x7fELF" + bytes(64))
+            with patch.object(cs, "capture_package_profile", lambda ctx: None):
+                cs.cmd_connect(env.ctx, argparse_ns(args=["file://" + str(remote)]))
+                sent = cs.cmd_resync(env.ctx, argparse_ns(side="local"))
+            reasons = {x["path"]: x["reason"] for x in sent["report"]["left_out"]}
+            self.assertNotIn("compiled", reasons["bin/notes.txt"])
+            self.assertIn("#!", reasons["bin/notes.txt"])
+            self.assertIn("compiled", reasons["bin/compiled"])
+
+
 class TranslationCatalogTests(unittest.TestCase):
     """The panel's strings live in i18n/<language>.json, like the built-in panels."""
 
@@ -2859,7 +2935,7 @@ class TranslationCatalogTests(unittest.TestCase):
         panel = (root / "Panel.qml").read_text(encoding="utf-8")
         model = (root / "Model.js").read_text(encoding="utf-8")
         used = set(re.findall(r'\btrn?\("([a-zA-Z0-9.-]+)"', panel))
-        used |= set(re.findall(r'\btx\(tr, "([a-zA-Z0-9.-]+)"', model))
+        used |= set(re.findall(r'\btxn?\(tr, "([a-zA-Z0-9.-]+)"', model))
         used |= {"state." + s for s in re.findall(r'case "([a-z-]+)": return "', model.split("function catalogueStateShort", 1)[1].split("}\n", 1)[0])}
         used = {k for k in used if not k.endswith(".")}
         self.assertGreater(len(used), 100)

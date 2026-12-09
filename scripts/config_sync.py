@@ -1710,17 +1710,24 @@ def check_repo_size(repo: Path) -> None:
         )
 
 
-def _starts_with_shebang(path: Path) -> bool:
+def _bin_file_kind(path: Path) -> str:
+    """script (starts with #!), binary (has NUL bytes or an executable
+    header) or text (anything else) for a file in ~/.local/bin."""
     try:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
-        return False
+        return "binary"
     try:
-        return os.read(fd, 2) == b"#!"
+        head = os.read(fd, 8192)
     except OSError:
-        return False
+        return "binary"
     finally:
         os.close(fd)
+    if head.startswith(b"#!"):
+        return "script"
+    if b"\0" in head or head.startswith((b"\x7fELF", b"MZ")):
+        return "binary"
+    return "text"
 
 
 def collect_inventory(ctx: Context, repo: Path, skipped: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -1948,10 +1955,13 @@ def collect_inventory(ctx: Context, repo: Path, skipped: list[dict[str, Any]] | 
             elif name.startswith("."):
                 skip(f"bin/{name}", "a hidden file; hidden files are not copied (they often hold secrets)")
             elif p.is_file():
-                if _starts_with_shebang(p):
+                kind = _bin_file_kind(p)
+                if kind == "script":
                     bin_names.add(name)
-                else:
+                elif kind == "binary":
                     skip(f"bin/{name}", "a compiled program, not a script; install it on each machine")
+                else:
+                    skip(f"bin/{name}", "a plain file without a #! line, so not a script; only scripts are synced")
     for name in sorted(bin_names):
         add(f"bin/{name}", local_bin / name, repo_bin / name, "bin")
 
@@ -2866,7 +2876,12 @@ def build_catalogue(
                     detail_bits.append("v" + str(manifest.get("version")))
                 if manifest.get("description"):
                     detail_bits.append(str(manifest.get("description"))[:120])
+        theme_names: dict[str, str] = {}
         if entry_id == "active-theme":
+            theme_names = {
+                "theme_repo": theme_display_name(repo_slug or local_slug) or "—",
+                "theme_here": theme_display_name(local_slug) if repo_slug and local_slug and repo_slug != local_slug else "",
+            }
             if repo_slug and local_slug and repo_slug != local_slug:
                 name = f"Active theme: {theme_display_name(repo_slug)} (here: {theme_display_name(local_slug)})"
             else:
@@ -2909,6 +2924,7 @@ def build_catalogue(
                 "runs_code": runs_code,
                 "machine_specific": not portable,
                 "hidden": hidden,
+                **theme_names,
             }
         )
     for sc in shortcuts:
@@ -3207,7 +3223,7 @@ def git_status_fields(repo: Path, fetch_error: str | None = None) -> dict[str, A
     conflicts = []
     merge_head = repo / ".git" / "MERGE_HEAD"
     if merge_head.exists() or (repo / ".git" / "rebase-merge").exists() or (repo / ".git" / "rebase-apply").exists():
-        unmerged = git_out(repo, "diff", "--name-only", "--diff-filter=U")
+        unmerged = "\n".join(p for p in git_out(repo, "diff", "-z", "--name-only", "--diff-filter=U").split("\0") if p)
         conflicts = [line for line in unmerged.splitlines() if line.strip()]
     remotes = git_out(repo, "remote", "get-url", "origin")
     return {
@@ -3596,9 +3612,12 @@ def baseline_paths(repo: Path, state: dict[str, Any]) -> set[str] | None:
             commits.append(c)
     found: set[str] | None = None
     for c in commits:
-        listing = git_out(repo, "ls-tree", "-r", "--name-only", "--full-tree", c, timeout=30)
+        # -z: names come back raw, NUL-separated. Without it git quotes and
+        # octal-escapes non-ASCII names ("guia de a\303\247\303\243o.txt"), and
+        # they never match the paths on disk.
+        listing = git_out(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", c, timeout=30)
         if listing:
-            found = (found or set()) | set(listing.splitlines())
+            found = (found or set()) | {p for p in listing.split("\0") if p}
     return found
 
 
@@ -3781,6 +3800,7 @@ def build_snapshot(ctx: Context, fetch: bool = False, integrate: bool = True) ->
         "undo_available": bool(state.get("last_apply_backup")),
         "last_apply_backup": state.get("last_apply_backup") or "",
         "has_baseline": bool(state.get("file_hashes")),
+        "receive_all": receive_all_preview(diff) if not state.get("file_hashes") else None,
     }
     return ok(
         {
@@ -4820,6 +4840,79 @@ def cmd_publish(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return snap
 
 
+HELD_RECEIVE_NEW = "new in the repo and not picked here; pick it in Choose items to take it"
+HELD_RECEIVE_DIFFERS = "this machine has its own version and never synced it, so Receive kept it; pick a side in Choose items"
+
+
+def receive_all_preview(diff: dict[str, Any]) -> dict[str, int]:
+    """What the confirmed first-sync Receive (take every safe item) would
+    bring, so its confirm can say it in numbers: items, files, bytes, and
+    how many of this machine's own files it replaces."""
+    items: set[str] = set()
+    files = replaces = size = 0
+    for item in diff.get("files") or []:
+        if item.get("hidden") or not item.get("portable") or not item.get("repo_exists"):
+            continue
+        if item.get("status") not in {"repo", "added-repo", "differs"}:
+            continue
+        files += 1
+        items.add(catalogue_key(item["path"])[0])
+        if item.get("local_exists"):
+            replaces += 1
+        try:
+            size += os.lstat(item["repo_path"]).st_size
+        except OSError:
+            pass
+    return {"items": len(items), "files": files, "bytes": size, "replaces": replaces}
+
+
+def receive_selection(
+    diff: dict[str, Any], include_machine: bool
+) -> tuple[list[str], list[str], bool, list[dict[str, Any]]]:
+    """What Receive from repo takes on a machine that has synced before: the
+    repo's changes to items this machine already has. Items it never picked
+    and files it has in its own never-synced version stay as they are; they
+    come back as left-out rows (one per item, not per file) for the report."""
+    entries = {e["id"]: e for e in (diff.get("catalogue") or {}).get("entries") or []}
+    held: list[dict[str, Any]] = []
+    held_entries: set[str] = set()
+
+    def hold_entry(entry_id: str, name: str) -> None:
+        if entry_id not in held_entries:
+            held_entries.add(entry_id)
+            held.append({"path": name, "reason": HELD_RECEIVE_NEW, "bytes": 0})
+
+    files: list[str] = []
+    for item in diff.get("files") or []:
+        if item.get("hidden") or not (item.get("portable") or include_machine) or not item.get("repo_exists"):
+            continue
+        status = item.get("status")
+        entry_id, _cat, name = catalogue_key(item["path"])
+        owned = bool((entries.get(entry_id) or {}).get("on_machine"))
+        if status == "repo" or (status == "added-repo" and owned and not item.get("not_picked")):
+            files.append(item["path"])
+        elif status == "added-repo":
+            hold_entry(entry_id, (entries.get(entry_id) or {}).get("name") or name)
+        elif status == "differs":
+            held.append({"path": item["path"], "reason": HELD_RECEIVE_DIFFERS, "bytes": 0})
+    shortcuts: list[str] = []
+    for sc in diff.get("shortcuts") or []:
+        if sc.get("hidden"):
+            continue
+        status = sc.get("status")
+        if status == "repo":
+            shortcuts.append(str(sc.get("keys")))
+        elif status == "added-repo":
+            hold_entry("shortcut:" + str(sc.get("keys")), f"{sc.get('keys')} — {sc.get('label')}")
+        elif status == "differs":
+            held.append({"path": "hypr/bindings.lua: " + str(sc.get("keys")), "reason": HELD_RECEIVE_DIFFERS, "bytes": 0})
+    if diff.get("shortcuts"):
+        # Shortcuts are taken one by one; the whole file would bring the rest.
+        files = [f for f in files if f != "hypr/bindings.lua"]
+    theme = THEME_REL in files
+    return files, shortcuts, theme, held
+
+
 def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     """Make this machine match the repo, or publish this machine over the repo."""
     side = (args.side or "repo").strip().lower()
@@ -4871,6 +4964,9 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     # would also include deletions that were never explicitly selected.
     plugins: list[str] = []
     theme = any(item["path"] == THEME_REL and not item.get("hidden") and item.get("status") in wanted_status for item in diff["files"])
+    held_back: list[dict[str, Any]] = []
+    if side == "repo" and getattr(args, "receive", False):
+        files, shortcuts, theme, held_back = receive_selection(diff, bool(args.include_machine))
 
     nested = argparse.Namespace(
         explicit=True,
@@ -4896,12 +4992,29 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         return preview
 
     if side == "repo":
+        held_note = ""
+        if held_back:
+            n_new = sum(1 for h in held_back if h["reason"] == HELD_RECEIVE_NEW)
+            n_own = len(held_back) - n_new
+            bits = []
+            if n_new:
+                bits.append(f"{n_new} item{'s' if n_new != 1 else ''} new in the repo")
+            if n_own:
+                bits.append(f"{n_own} file{'s' if n_own != 1 else ''} with this machine's own version")
+            held_note = " Not taken: " + " and ".join(bits) + " (see the report; pick them in Choose items)."
         if not files and not shortcuts and not plugins and not theme:
             snap = build_snapshot(ctx, fetch=False)
-            snap["message"] = "Nothing from the repo to apply. This machine may already match."
+            snap["message"] = "Nothing from the repo to update here." + held_note
+            if held_back:
+                snap["report"] = build_report("apply", [], diff, held_back)
             return snap
         result = cmd_apply(ctx, nested)
-        result["message"] = "Resynced this machine from the repo. " + str(result.get("message") or "")
+        if held_back and isinstance(result.get("report"), dict):
+            report = result["report"]
+            merged = held_back + list(report.get("left_out") or [])
+            report["left_out"] = merged[:200]
+            report["left_out_count"] = len(merged)
+        result["message"] = "Resynced this machine from the repo. " + str(result.get("message") or "") + held_note
         result["resync"] = "repo"
         return result
 
@@ -5014,6 +5127,9 @@ def cmd_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         args=[],
         command="resync",
         url=None,
+        # A machine that synced before takes updates to what it has; the
+        # confirmed first-sync "take every safe item" takes everything.
+        receive=bool(state.get("file_hashes")),
     )
     result = cmd_resync(ctx, nested)
     if dry_run:

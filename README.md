@@ -29,8 +29,8 @@ It sends everything portable (Hyprland, shell and bar, terminals, themes with
 their wallpapers and videos, plugins, AI skills and agents, application lists)
 to the repo, commits and uploads it. When it finishes, the Overview tab shows what
 was sent, grouped by kind, and what was **left out and why** (a file over the
-per-file limit, a symbolic link, a hidden file, a compiled program in
-`~/.local/bin`, the display layout, an item you chose to ignore, Sync Mesh
+per-file limit, a symbolic link, a hidden file, a file in `~/.local/bin`
+that is not a script, the display layout, an item you chose to ignore, Sync Mesh
 itself, and anything the repo kept because it is newer).
 
 Send never silently replaces the repo. On a machine that has never synced,
@@ -48,8 +48,12 @@ timestamped backup is written first and **Undo last apply** puts everything
 back. Items that run code (plugins, hooks, scripts) are marked so you can
 decide whether to trust them.
 
-**Receive from repo** takes every safe item at once. On a machine that has
-never synced it asks first.
+**Receive from repo** updates the items this machine already has (picked or
+applied before) in one step. Items that are new in the repo and files this
+machine has its own never-synced version of are not taken: the report lists
+them so you can pick them in **Choose items**. On a machine that has never
+synced, Receive takes everything and asks first, with the item count, the size
+and how many of this machine's files it would replace.
 
 The same catalogue works the other way: tick items and press **Send to repo** to
 publish only those.

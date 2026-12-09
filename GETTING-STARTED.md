@@ -124,7 +124,7 @@ On the new Omarchy machine:
 3. This time the repo is **not** empty. Click **Choose items** (or press `c`): a catalogue of every plugin, theme, AI skill/agent, changed shortcut, terminal, Hyprland file and application list in the repo, each with its state (New, Update, Same, Changed here, Both changed).
 4. Tick what you want (or the tick-all icon on an open category), then **Apply** and confirm. Only the ticked items change. A timestamped backup is written under `~/.config/omarchy-backup.*` first, and **Undo last apply** on the Overview tab restores it.
 
-**Receive from repo** takes every safe item at once instead. On a machine that has never synced, it asks before changing anything.
+**Receive from repo** updates, in one step, the items this machine already has (picked or applied before). Items new in the repo, and files this machine has its own never-synced version of, are listed in the report instead of taken; pick them in **Choose items**. On a machine that has never synced, Receive takes everything, and asks first with the item count, the size and how many of this machine's files it would replace.
 
 After that, daily life is:
 

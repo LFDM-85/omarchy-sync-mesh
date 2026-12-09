@@ -208,11 +208,26 @@
   "time.hours": "há %1 h",
   "time.days": "há %1 d",
   "list.more": "%1 +%2 mais",
-  "category.toApply": "%1 a aplicar",
-  "category.toSend": "%1 a enviar",
-  "category.ticked": "%1 marcados",
-  "category.notPicked": "%1 não escolhidos",
-  "category.allSame": "%1 no repositório · tudo igual",
+  "category.toApply": {
+    "one": "%1 a aplicar",
+    "other": "%1 a aplicar"
+  },
+  "category.toSend": {
+    "one": "%1 a enviar",
+    "other": "%1 a enviar"
+  },
+  "category.ticked": {
+    "one": "%1 marcado",
+    "other": "%1 marcados"
+  },
+  "category.notPicked": {
+    "one": "%1 não escolhido",
+    "other": "%1 não escolhidos"
+  },
+  "category.allSame": {
+    "one": "%1 no repositório · tudo igual",
+    "other": "%1 no repositório · tudo igual"
+  },
   "categoryTitle.plugins": "Plugins",
   "categoryTitle.themes": "Temas",
   "categoryTitle.ai": "Skills, agentes e instruções de IA",
@@ -224,5 +239,16 @@
   "categoryTitle.hooks": "Hooks",
   "categoryTitle.scripts": "Scripts auxiliares",
   "categoryTitle.display": "Disposição dos ecrãs (só nesta máquina)",
-  "categoryTitle.other": "Outros"
+  "categoryTitle.other": "Outros",
+  "confirm.receiveAllCount": {
+    "one": "Receber %1 item do repositório (%2)?",
+    "other": "Receber %1 itens do repositório (%2)?"
+  },
+  "confirm.replaces": {
+    "one": "%1 ficheiro desta máquina é substituído.",
+    "other": "%1 ficheiros desta máquina são substituídos."
+  },
+  "section.details": "Detalhes",
+  "entry.activeTheme": "Tema ativo: %1",
+  "entry.activeThemeHere": "Tema ativo: %1 (aqui: %2)"
 }

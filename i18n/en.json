@@ -208,11 +208,26 @@
   "time.hours": "%1h ago",
   "time.days": "%1d ago",
   "list.more": "%1 +%2 more",
-  "category.toApply": "%1 to apply",
-  "category.toSend": "%1 to send",
-  "category.ticked": "%1 ticked",
-  "category.notPicked": "%1 not picked",
-  "category.allSame": "%1 in repo · all the same",
+  "category.toApply": {
+    "one": "%1 to apply",
+    "other": "%1 to apply"
+  },
+  "category.toSend": {
+    "one": "%1 to send",
+    "other": "%1 to send"
+  },
+  "category.ticked": {
+    "one": "%1 ticked",
+    "other": "%1 ticked"
+  },
+  "category.notPicked": {
+    "one": "%1 not picked",
+    "other": "%1 not picked"
+  },
+  "category.allSame": {
+    "one": "%1 in repo · all the same",
+    "other": "%1 in repo · all the same"
+  },
   "categoryTitle.plugins": "Plugins",
   "categoryTitle.themes": "Themes",
   "categoryTitle.ai": "AI skills, agents and instructions",
@@ -224,5 +239,16 @@
   "categoryTitle.hooks": "Hooks",
   "categoryTitle.scripts": "Helper scripts",
   "categoryTitle.display": "Display layout (this machine only)",
-  "categoryTitle.other": "Other"
+  "categoryTitle.other": "Other",
+  "confirm.receiveAllCount": {
+    "one": "Take %1 item from the repo (%2)?",
+    "other": "Take %1 items from the repo (%2)?"
+  },
+  "confirm.replaces": {
+    "one": "%1 of this machine's files is replaced.",
+    "other": "%1 of this machine's files are replaced."
+  },
+  "section.details": "Details",
+  "entry.activeTheme": "Active theme: %1",
+  "entry.activeThemeHere": "Active theme: %1 (here: %2)"
 }

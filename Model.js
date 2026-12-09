@@ -404,6 +404,16 @@ function tx(tr, key, english) {
   return english
 }
 
+// A counted label: the translator's plural form for n, or the English one.
+function txn(tr, key, n, englishOne, englishOther) {
+  var count = Number(n)
+  if (tr && tr.n) {
+    var s = tr.n(key, count)
+    if (s && s !== key) return s.replace("%1", count)
+  }
+  return (count === 1 ? englishOne : englishOther).replace("%1", count)
+}
+
 function relativeAgo(iso, tr) {
   if (!iso) return tx(tr, "time.never", "never")
   var then = Date.parse(iso)
@@ -584,12 +594,12 @@ function categorySummary(cat, picked, tr) {
   var parts = []
   var notPicked = Number(cat.not_picked || 0)
   var toApply = Number(cat.to_apply || 0) - notPicked
-  if (toApply > 0) parts.push(tx(tr, "category.toApply", "%1 to apply").replace("%1", toApply))
-  if (Number(cat.to_publish || 0) > 0) parts.push(tx(tr, "category.toSend", "%1 to send").replace("%1", cat.to_publish))
-  if (Number(picked || 0) > 0) parts.push(tx(tr, "category.ticked", "%1 ticked").replace("%1", picked))
+  if (toApply > 0) parts.push(txn(tr, "category.toApply", toApply, "%1 to apply", "%1 to apply"))
+  if (Number(cat.to_publish || 0) > 0) parts.push(txn(tr, "category.toSend", cat.to_publish, "%1 to send", "%1 to send"))
+  if (Number(picked || 0) > 0) parts.push(txn(tr, "category.ticked", picked, "%1 ticked", "%1 ticked"))
   if (parts.length === 0) parts.push(notPicked > 0
-    ? tx(tr, "category.notPicked", "%1 not picked").replace("%1", notPicked)
-    : tx(tr, "category.allSame", "%1 in repo · all the same").replace("%1", cat.in_repo))
+    ? txn(tr, "category.notPicked", notPicked, "%1 not picked", "%1 not picked")
+    : txn(tr, "category.allSame", cat.in_repo, "%1 in repo · all the same", "%1 in repo · all the same"))
   return parts.join(" · ")
 }
 

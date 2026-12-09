@@ -37,10 +37,21 @@ Panel {
     return t && t !== key ? t : String(english || "")
   }
   // Handed to Model.js so its labels translate too.
-  readonly property var translator: ({ t: function(key) { return strings.t(key) } })
+  readonly property var translator: ({
+    t: function(key) { return strings.t(key) },
+    n: function(key, count) { return strings.tn(key, Number(count)) }
+  })
   readonly property string scriptPath: String(Qt.resolvedUrl("scripts/config_sync.py")).replace(/^file:\/\//, "")
 
   property bool busy: false
+  // Storage and repo facts on the overview: folded unless opened, or unless
+  // something there needs attention.
+  property bool detailsOpen: false
+  readonly property bool storageShown: detailsOpen
+    || !!(status && status.storage && status.storage.near_limit)
+  readonly property bool repoShown: detailsOpen || editingRepo
+    || !!(status && status.fetch_error) || syncState === "invalid"
+  readonly property bool detailsShown: storageShown || repoShown
   property string lastError: ""
   property string lastMessage: ""
   property string pendingAction: ""
@@ -761,7 +772,13 @@ Panel {
       var warn = confirmWarning()
       return warn ? msg + " " + warn : msg
     }
-    if (k === "receive-all") return tr("confirm.receiveAll")
+    if (k === "receive-all") {
+      // The first sync's "take everything" says what everything is.
+      var pre = (status && status.receive_all) || null
+      if (!pre || !Number(pre.items)) return tr("confirm.receiveAll")
+      var take = trn("confirm.receiveAllCount", pre.items).arg(Model.formatBytes(pre.bytes))
+      return Number(pre.replaces) > 0 ? take + " " + trn("confirm.replaces", pre.replaces) : take
+    }
     if (k === "undo") return tr("confirm.undo")
     if (k === "publish") return syncState === "empty" ? tr("confirm.seed") : tr("confirm.sendTicked")
     if (k === "apply") {
@@ -1502,9 +1519,80 @@ Panel {
         }
       }
 
+      // Storage and repo facts fold into one Details row, so the overview
+      // ends on a whole row under the height cap; it opens by itself when
+      // something there needs attention.
+      Column {
+        width: parent.width
+        spacing: Style.space(10)
+        PanelSeparator { foreground: root.foreground }
+        CursorSurface {
+          width: parent.width
+          implicitHeight: detailsRow.implicitHeight + Style.spacing.rowPaddingX
+          hasCursor: detailsMa.containsMouse
+          foreground: root.foreground
+          MouseArea {
+            id: detailsMa
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.detailsOpen = !root.detailsOpen
+          }
+          RowLayout {
+            id: detailsRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(10)
+            Text {
+              textFormat: Text.PlainText
+              text: "󰋽"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading
+              Layout.alignment: Qt.AlignVCenter
+            }
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.tr("section.details")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              elide: Text.ElideRight
+            }
+            Text {
+              visible: !root.detailsShown
+              Layout.maximumWidth: detailsRow.width * 0.5
+              textFormat: Text.PlainText
+              text: {
+                var st = root.status || {}
+                var bits = [Model.repoName(st.repo_url) || ""]
+                if (st.storage) bits.push(Model.formatBytes(st.storage.worktree_bytes))
+                return bits.filter(function(b) { return b !== "" }).join(" · ")
+              }
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideMiddle
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.detailsShown ? "󰅀" : (Commons.I18n.rightToLeft ? "󰅁" : "󰅂")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.icon
+              Layout.alignment: Qt.AlignVCenter
+            }
+          }
+        }
+      }
+
       // Storage and limits.
       Column {
-        visible: !!(root.status && root.status.storage)
+        visible: root.storageShown && !!(root.status && root.status.storage)
         width: parent.width
         spacing: Style.space(10)
 
@@ -1555,6 +1643,7 @@ Panel {
 
       // The linked repo.
       Column {
+        visible: root.repoShown
         width: parent.width
         spacing: Style.space(10)
 
@@ -2028,7 +2117,13 @@ Panel {
       Text {
         Layout.fillWidth: true
         textFormat: Text.PlainText
-        text: String(rowRoot.entry.name || rowRoot.entry.id || "")
+        text: {
+          var e = rowRoot.entry
+          if (e.id === "active-theme" && e.theme_repo !== undefined)
+            return e.theme_here ? root.tr("entry.activeThemeHere").arg(e.theme_repo).arg(e.theme_here)
+                                : root.tr("entry.activeTheme").arg(e.theme_repo)
+          return String(e.name || e.id || "")
+        }
         color: root.foreground
         opacity: rowRoot.actionable ? 1 : 0.6
         font.family: root.fontFamily
